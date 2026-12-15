@@ -13,7 +13,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// TestFilterQuotedFilesForUser covers the two gating rules for issue #1560
+// TestFilterQuotedFilesForUser covers group quotes of user uploads (issue #1560)
 // in isolation: only @-bot-triggers forward files, and only the same IM user
 // is allowed to forward them.
 func TestFilterQuotedFilesForUser(t *testing.T) {
@@ -93,7 +93,7 @@ func TestFilterQuotedFilesForUser(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &Platform{platformName: "feishu", botOpenID: botOpenID}
-			got := p.filterQuotedFilesForUser(tc.metas, tc.mentions, tc.userID)
+			got := p.filterQuotedFilesForUser(tc.metas, tc.mentions, tc.userID, replyContext{})
 			if len(got) != tc.wantLen {
 				t.Fatalf("len = %d, want %d", len(got), tc.wantLen)
 			}

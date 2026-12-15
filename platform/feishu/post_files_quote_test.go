@@ -43,13 +43,13 @@ func TestQuotedPostFilesStayLazyAndRetainSender(t *testing.T) {
 		t.Fatal("quoted files fetched eagerly")
 	}
 	mentions := []*larkim.MentionEvent{{Id: &larkim.UserId{OpenId: strPtr("ou_bot")}}}
-	if len(p.filterQuotedFilesForUser(msg.files, nil, "ou_owner")) != 0 {
+	if len(p.filterQuotedFilesForUser(msg.files, nil, "ou_owner", replyContext{})) != 0 {
 		t.Fatal("missing mention allowed")
 	}
-	if len(p.filterQuotedFilesForUser(msg.files, mentions, "ou_other")) != 0 {
+	if len(p.filterQuotedFilesForUser(msg.files, mentions, "ou_other", replyContext{})) != 0 {
 		t.Fatal("foreign sender allowed")
 	}
-	if len(p.filterQuotedFilesForUser(msg.files, mentions, "ou_owner")) != 1 {
+	if len(p.filterQuotedFilesForUser(msg.files, mentions, "ou_owner", replyContext{})) != 1 {
 		t.Fatal("same sender mention rejected")
 	}
 }

@@ -111,9 +111,11 @@ type replyContext struct {
 	chatID          string
 	sessionKey      string
 	bootstrapThread bool
+	privateChat     bool
 }
 
 type Platform struct {
+	sentReports                reportCache
 	mu                         sync.RWMutex
 	platformName               string
 	domain                     string
@@ -1432,7 +1434,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, privateChat: chatType == "p2p"}
 	slog.Debug(p.tag()+": routed inbound message",
 		"message_id", messageID,
 		"session_key", sessionKey,
@@ -1505,14 +1507,7 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			return
 		}
 		text := stripMentions(textBody.Text, mentions, p.getBotOpenID())
-		// On-demand quoted-file retrieval (issue #1560): the filter
-		// decides whether ANY of the quoted file candidates are eligible
-		// (gates: @bot mention AND same IM user as the trigger). Only
-		// then do we actually fetch the bytes — never eagerly. Quote
-		// without mention, or an ordinary un-quoted message, results in
-		// zero file-resource API calls.
-		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
-		quotedFiles := p.downloadQuotedFiles(ctx, approvedFileMetas)
+		quotedFiles := p.resolveQuotedFiles(ctx, &quoted, mentions, userID, rctx, text)
 		if text == "" && quoted.text == "" && len(quoted.images) == 0 && len(quotedFiles) == 0 {
 			slog.Debug(p.tag()+": dropping empty text after mention stripping",
 				"message_id", messageID,
@@ -1570,6 +1565,7 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			})
 			return
 		}
+		quotedFiles := p.resolveQuotedFiles(ctx, &quoted, mentions, userID, rctx, "")
 		p.dispatchCoreMessage(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
@@ -1577,6 +1573,7 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			Content:           "",
 			ExtraContent:      quoted.text,
 			Images:            append(quoted.images, core.ImageAttachment{MimeType: mimeType, Data: imgData}),
+			Files:             quotedFiles,
 			ReplyCtx:          rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
@@ -1621,8 +1618,8 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 		textParts, images := p.parsePostContent(messageID, content)
 		files, notices := p.downloadPostFiles(messageID, content, strings.Join(textParts, "\n"))
 		textParts = append(textParts, notices...)
-		files = append(files, p.downloadQuotedFiles(ctx, p.filterQuotedFilesForUser(quoted.files, mentions, userID))...)
 		text := stripMentions(strings.Join(textParts, "\n"), mentions, p.getBotOpenID())
+		files = append(files, p.resolveQuotedFiles(ctx, &quoted, mentions, userID, rctx, text)...)
 		if text == "" && len(images) == 0 && len(files) == 0 && quoted.text == "" && len(quoted.images) == 0 {
 			return
 		}
@@ -1657,18 +1654,20 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			return
 		}
 		slog.Debug(p.tag()+": file downloaded", "file_name", fileBody.FileName, "size", len(fileData))
-		mimeType := detectMimeType(fileData)
+		quotedFiles := p.resolveQuotedFiles(ctx, &quoted, mentions, userID, rctx, "")
+		mimeType := http.DetectContentType(fileData)
 		// Flush any image batch buffered earlier in this session (#1686 P1-B).
 		p.flushImageBatchForSession(sessionKey)
 		p.dispatchCoreMessage(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Files: []core.FileAttachment{{
+			ExtraContent: quoted.text,
+			Files: append(quotedFiles, core.FileAttachment{
 				MimeType: mimeType,
 				Data:     fileData,
 				FileName: fileBody.FileName,
-			}},
+			}),
 			ReplyCtx:          rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
@@ -1999,26 +1998,21 @@ type chainMessage struct {
 	senderName string
 	senderType string // "user" or "app"
 	senderID   string // Feishu open_id (or app_id for bots) — used by the caller
-	// to enforce same-user privacy when forwarding quoted files.
+	// to enforce sender and chat checks when forwarding quoted files.
 	text     string
 	images   []core.ImageAttachment
 	files    []quotedFileMeta
 	parentID string
 }
 
-// quotedFileMeta records one downloaded-file candidate from a quoted parent
-// message. We deliberately keep this as metadata only (no Data bytes) so
-// the file-resource API call can be deferred until the dispatcher is sure
-// the trigger actually requires it — issue #1560 acceptance rule:
-// "quote without mention → no fetch" and "ordinary message → no fetch".
-// The Feishu sender id travels with each meta so the dispatcher can drop
-// entries whose sender differs from the user who triggered the @bot
-// mention (the privacy rule).
+// Keep untrusted file metadata separate from the payload until access is checked.
 type quotedFileMeta struct {
-	fileKey   string
-	fileName  string
-	messageID string
-	senderID  string
+	senderType string
+	chatID     string
+	fileKey    string
+	fileName   string
+	messageID  string
+	senderID   string
 }
 
 type quotedMessage struct {
@@ -2036,7 +2030,7 @@ const maxReplyChainDepth = 5
 // For multi-level reply chains, it traces parent_id links up to maxReplyChainDepth
 // levels and returns the full conversation chain.
 // Files in the chain are downloaded on-demand; the per-file sender_id is
-// kept so the dispatcher can enforce same-user privacy (issue #1560).
+// kept so the dispatcher can enforce sender and chat checks (issue #1560).
 // Returns empty content on any failure (graceful degradation — the user's own
 // message is still delivered without the quote).
 func (p *Platform) fetchQuotedMessage(ctx context.Context, parentID string) quotedMessage {
@@ -2079,6 +2073,7 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 		Code int `json:"code"`
 		Data struct {
 			Items []struct {
+				ChatID   string `json:"chat_id"`
 				MsgType  string `json:"msg_type"`
 				ParentID string `json:"parent_id"`
 				Sender   struct {
@@ -2145,18 +2140,13 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 			}
 		}
 	case "file":
-		// Quoted file attachment (issue #1560). We do NOT download the file
-		// body here — that would defeat the "fetch only when bot is
-		// mentioned + same user" gate. Instead we capture only the
-		// metadata (file_key, file_name, message_id, sender_id); the
-		// dispatcher downloads the bytes later if and only if the trigger
-		// conditions hold.
+		// Defer resource access until the dispatcher verifies chat and sender.
 		text = "[file]"
 		var fileBody struct {
 			FileKey  string `json:"file_key"`
 			FileName string `json:"file_name"`
 		}
-		if err := json.Unmarshal([]byte(content), &fileBody); err == nil && fileBody.FileKey != "" {
+		if err := json.Unmarshal([]byte(content), &fileBody); err == nil {
 			files = append(files, quotedFileMeta{
 				fileKey:   fileBody.FileKey,
 				fileName:  fileBody.FileName,
@@ -2167,7 +2157,7 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 	case "media":
 		// Quoted video/audio — same lazy-download treatment as "file": we
 		// keep only the metadata so the dispatcher can decide whether to
-		// pull the bytes based on the @bot + same-user gates.
+		// pull the bytes based on the chat and sender checks.
 		text = "[media]"
 		var mediaBody struct {
 			FileKey  string `json:"file_key"`
@@ -2196,6 +2186,10 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 		return nil
 	}
 
+	for i := range files {
+		files[i].chatID = item.ChatID
+		files[i].senderType = item.Sender.SenderType
+	}
 	// Resolve sender name.
 	senderName := ""
 	if item.Sender.SenderType == "app" {
@@ -2233,7 +2227,7 @@ func collectReplyChainImages(chain []chainMessage) []core.ImageAttachment {
 
 // collectReplyChainFiles flattens file metadata from every chainMessage.
 // Only the metadata is returned — actual download of file bytes is the
-// dispatcher's job (gated on @bot mention + same-user privacy). Including
+// dispatcher's job (gated on chat type and sender). Including
 // the sender_id per entry is essential: without it the dispatcher cannot
 // tell whose file is whose when the chain spans multiple IM users.
 func collectReplyChainFiles(chain []chainMessage) []quotedFileMeta {
@@ -2975,7 +2969,11 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 		return fmt.Errorf("%s: build file message: %w", p.tag(), err)
 	}
 
-	return p.sendMediaMessage(ctx, rc, msgType, fileContent)
+	if err := p.sendMediaMessage(ctx, rc, msgType, fileContent); err != nil {
+		return err
+	}
+	p.sentReports.put(rc.chatID, *uploadResp.Data.FileKey, file.Data)
+	return nil
 }
 
 func (p *Platform) sendMediaMessage(ctx context.Context, rc replyContext, msgType, content string) error {
@@ -3062,7 +3060,11 @@ func (p *Platform) downloadImage(messageID, imageKey string) ([]byte, string, er
 }
 
 func (p *Platform) downloadResource(messageID, fileKey, resType string) ([]byte, error) {
-	resp, err := p.client.Im.MessageResource.Get(context.Background(),
+	return p.downloadResourceContext(context.Background(), messageID, fileKey, resType)
+}
+
+func (p *Platform) downloadResourceContext(ctx context.Context, messageID, fileKey, resType string) ([]byte, error) {
+	resp, err := p.client.Im.MessageResource.Get(ctx,
 		larkim.NewGetMessageResourceReqBuilder().
 			MessageId(messageID).
 			FileKey(fileKey).
@@ -3072,7 +3074,7 @@ func (p *Platform) downloadResource(messageID, fileKey, resType string) ([]byte,
 		return nil, fmt.Errorf("%s: resource API: %w", p.tag(), err)
 	}
 	if !resp.Success() {
-		return nil, fmt.Errorf("%s: resource API code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+		return nil, &resourceError{code: resp.Code, err: fmt.Errorf("%s: resource API code=%d msg=%s", p.tag(), resp.Code, resp.Msg)}
 	}
 	if resp.File == nil {
 		return nil, fmt.Errorf("%s: resource API returned nil file body", p.tag())
@@ -3479,90 +3481,6 @@ func isBotMentioned(mentions []*larkim.MentionEvent, botOpenID string) bool {
 		}
 	}
 	return false
-}
-
-// filterQuotedFilesForUser applies the two gating rules for issue #1560
-// without downloading anything yet:
-//  1. The triggering message must explicitly @-mention the bot. We never
-//     pull quoted files for messages that quote a file but do not address
-//     the bot — avoids silent background work on every chatter message
-//     and bounds Feishu's high-frequency read path on the file-resource
-//     API.
-//  2. Each quoted file's Feishu sender must match the user who triggered
-//     the current message. This is the privacy guard: even though the
-//     reporter said "user A uploaded and user A re-quotes", the
-//     implementation must refuse to forward a file uploaded by a different
-//     group member. Sender ids come from Feishu's open_id (user) or
-//     app_id (bot) — both are stable, comparable strings.
-//
-// Returns metadata for the surviving entries. The caller is then expected
-// to call downloadQuotedFiles once to actually fetch the bytes, so that
-// downloads happen strictly *after* both gates have been satisfied.
-func (p *Platform) filterQuotedFilesForUser(metas []quotedFileMeta, mentions []*larkim.MentionEvent, userID string) []quotedFileMeta {
-	if len(metas) == 0 || userID == "" {
-		return nil
-	}
-	if !isBotMentioned(mentions, p.getBotOpenID()) {
-		return nil
-	}
-	var kept []quotedFileMeta
-	for _, m := range metas {
-		if m.senderID == "" || m.senderID != userID {
-			// Either the upstream sender is unknown (defensive — should not
-			// happen for messages we successfully fetched) or it differs
-			// from the current user. Either way we drop the file: same-user
-			// is the explicit privacy default per the reporter's choice (a).
-			slog.Debug(p.tag()+": dropping quoted file: same-user mismatch",
-				"file_name", m.fileName,
-				"file_sender", m.senderID,
-				"current_user", userID,
-			)
-			continue
-		}
-		kept = append(kept, m)
-	}
-	return kept
-}
-
-// downloadQuotedFiles performs the actual on-demand downloads for each
-// surviving quotedFileMeta entry. Each call hits Feishu's
-// /open-apis/im/v1/messages/:message_id/resources/:file_key endpoint.
-// We make one call per entry so a single failure cannot break the rest.
-// Per the issue #1560 acceptance rules this function MUST be reached only
-// after filterQuotedFilesForUser has approved each entry — otherwise the
-// on-demand fetch guarantee is violated.
-func (p *Platform) downloadQuotedFiles(ctx context.Context, metas []quotedFileMeta) []core.FileAttachment {
-	if len(metas) == 0 {
-		return nil
-	}
-	var out []core.FileAttachment
-	for _, m := range metas {
-		if m.fileKey == "" || m.messageID == "" {
-			continue
-		}
-		data, err := p.downloadResource(m.messageID, m.fileKey, "file")
-		if err != nil {
-			slog.Warn(p.tag()+": download quoted file failed; skipping this entry",
-				"error", err,
-				"message_id", m.messageID,
-				"file_key", m.fileKey,
-				"file_name", m.fileName,
-			)
-			continue
-		}
-		out = append(out, core.FileAttachment{
-			MimeType: detectMimeType(data),
-			Data:     data,
-			FileName: m.fileName,
-		})
-	}
-	if len(out) > 0 {
-		slog.Info(p.tag()+": downloaded quoted file(s) for same-user quote",
-			"count", len(out),
-			"requested", len(metas),
-		)
-	}
-	return out
 }
 
 // isAttachmentMsgType reports whether a Feishu message type carries only an
