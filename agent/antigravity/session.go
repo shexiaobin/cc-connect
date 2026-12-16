@@ -77,20 +77,9 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("session is closed")
 	}
 
-	// Capture existing chat logs so we can identify a new session on first turn
-	preEntries := make(map[string]bool)
-	homeDir, err := os.UserHomeDir()
-	if err == nil {
-		slug := antigravityProjectSlug(as.workDir)
-		chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
-		if entries, err := os.ReadDir(chatsDir); err == nil {
-			for _, entry := range entries {
-				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".jsonl") {
-					preEntries[entry.Name()] = true
-				}
-			}
-		}
-	}
+	// Capture existing chat logs/conversation DBs so we can identify a new
+	// session on first turn even when stream-json output is unavailable.
+	preEntries := snapshotAntigravitySessions(as.workDir)
 
 	// Save images and files into the workspace
 	attachDir := filepath.Join(as.workDir, ".cc-connect", "attachments")
@@ -214,6 +203,9 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 		// Antigravity currently names this compatibility flag --gemini_dir.
 		args = append(args, "--gemini_dir="+agyConfigDir, "--print-timeout=24h")
 	}
+	if !hasOutputFormatFlag(as.extraArgs) {
+		args = append(args, "--output-format", "stream-json")
+	}
 	if isResume {
 		args = append(args, "--conversation", chatID)
 	}
@@ -227,8 +219,81 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
+func hasOutputFormatFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--output-format" || strings.HasPrefix(arg, "--output-format=") {
+			return true
+		}
+	}
+	return false
+}
+
+type agyUsage struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
+type agyToolInfo struct {
+	Name       string         `json:"name"`
+	Parameters map[string]any `json:"parameters"`
+	Output     string         `json:"output"`
+	Error      string         `json:"error"`
+}
+
+type agyStepUpdate struct {
+	ConversationID string       `json:"conversation_id"`
+	StepIndex      int          `json:"step_index"`
+	State          string       `json:"state"`
+	StepType       string       `json:"step_type"`
+	TextDelta      string       `json:"text_delta"`
+	ThinkingDelta  string       `json:"thinking_delta"`
+	ToolName       string       `json:"tool_name"`
+	ToolInfo       *agyToolInfo `json:"tool_info"`
+	Usage          *agyUsage    `json:"usage"`
+}
+
+type agyResultPayload struct {
+	ConversationID string    `json:"conversation_id"`
+	Status         string    `json:"status"`
+	Response       string    `json:"response"`
+	Error          string    `json:"error"`
+	Usage          *agyUsage `json:"usage"`
+}
+
+type agyStreamEvent struct {
+	Event          string            `json:"event"`
+	ConversationID string            `json:"conversation_id"`
+	StepUpdate     *agyStepUpdate    `json:"step_update"`
+	Result         *agyResultPayload `json:"result"`
+}
+
+func (as *antigravitySession) recordSessionID(sid string) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" || as.CurrentSessionID() == sid {
+		return
+	}
+	as.chatID.Store(sid)
+	slog.Debug("antigravitySession: recorded session ID", "session_id", sid)
+	select {
+	case as.events <- core.Event{Type: core.EventText, SessionID: sid}:
+	case <-as.ctx.Done():
+	}
+}
+
 func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
+
+	var (
+		sawStreamJSON bool
+		streamedText  bool
+		finalResult   *agyResultPayload
+		seenToolStart = make(map[int]bool)
+		seenToolDone  = make(map[int]bool)
+	)
+
 	defer func() {
 		for _, f := range tempFiles {
 			_ = os.Remove(f)
@@ -236,9 +301,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 
 		err := cmd.Wait()
 
-		// Detect conversation ID if this was the first turn of a fresh session.
-		// agy may flush the chat file only while the process is exiting, so wait
-		// for process reaping before scanning the chat directory.
+		// Detect conversation ID if this was the first turn of a fresh session
+		// and stream-json did not already report it.
 		if as.CurrentSessionID() == "" {
 			var sid string
 			for attempt := 0; attempt < 15; attempt++ {
@@ -249,31 +313,68 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 				time.Sleep(20 * time.Millisecond)
 			}
 			if sid != "" {
-				as.chatID.Store(sid)
-				slog.Debug("antigravitySession: detected session ID", "session_id", sid)
-				// Emit an EventText carrying the session ID back to core.
-				select {
-				case as.events <- core.Event{Type: core.EventText, SessionID: sid}:
-				case <-as.ctx.Done():
-				}
+				as.recordSessionID(sid)
 			}
 		}
 
 		sid := as.CurrentSessionID()
+		var resultErr error
+		if finalResult != nil && (strings.EqualFold(finalResult.Status, "ERROR") || strings.TrimSpace(finalResult.Error) != "") {
+			errMsg := strings.TrimSpace(finalResult.Error)
+			if errMsg == "" {
+				errMsg = "antigravity turn failed"
+			}
+			resultErr = fmt.Errorf("%s", errMsg)
+		}
+
 		if err != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
 			if stderrMsg != "" {
 				slog.Error("antigravitySession: process failed", "error", err, "stderr", stderrMsg)
+				if resultErr == nil {
+					resultErr = fmt.Errorf("%s", stderrMsg)
+				}
 				select {
 				case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}:
 				case <-as.ctx.Done():
 				}
+			} else if resultErr != nil {
+				slog.Error("antigravitySession: turn failed", "error", resultErr)
+				select {
+				case as.events <- core.Event{Type: core.EventError, Error: resultErr}:
+				case <-as.ctx.Done():
+				}
 			}
+		} else if resultErr != nil {
+			slog.Error("antigravitySession: result error", "error", resultErr)
+			select {
+			case as.events <- core.Event{Type: core.EventError, Error: resultErr}:
+			case <-as.ctx.Done():
+			}
+		}
+
+		resEvt := core.Event{
+			Type:      core.EventResult,
+			SessionID: sid,
+			Done:      true,
+			Error:     resultErr,
+		}
+		if finalResult != nil {
+			if finalResult.Response != "" {
+				resEvt.Content = finalResult.Response
+			}
+			if finalResult.Usage != nil {
+				resEvt.InputTokens = finalResult.Usage.InputTokens
+				resEvt.OutputTokens = finalResult.Usage.OutputTokens
+				resEvt.CacheReadInputTokens = finalResult.Usage.CacheReadTokens
+			}
+		} else if !streamedText && resultErr != nil {
+			resEvt.Content = resultErr.Error()
 		}
 
 		// Finalize turn.
 		select {
-		case as.events <- core.Event{Type: core.EventResult, SessionID: sid, Done: true}:
+		case as.events <- resEvt:
 		case <-as.ctx.Done():
 		}
 	}()
@@ -284,16 +385,36 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 	}()
 
 	reader := bufio.NewReader(stdout)
-	buf := make([]byte, 1024)
-
 	for {
-		n, err := reader.Read(buf)
-		if n > 0 {
-			text := string(buf[:n])
-			select {
-			case as.events <- core.Event{Type: core.EventText, Content: text}:
-			case <-as.ctx.Done():
-				return
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" && strings.HasPrefix(trimmed, "{") {
+				var ev agyStreamEvent
+				if json.Unmarshal([]byte(trimmed), &ev) == nil && isKnownAgyStreamEvent(ev.Event) {
+					sawStreamJSON = true
+					as.handleStreamEvent(&ev, &streamedText, &finalResult, seenToolStart, seenToolDone)
+					if err != nil {
+						if err != io.EOF && !strings.Contains(err.Error(), "file already closed") {
+							slog.Error("antigravitySession: read error", "error", err)
+							select {
+							case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
+							case <-as.ctx.Done():
+							}
+						}
+						return
+					}
+					continue
+				}
+			}
+
+			// Fallback for plain-text output (legacy agy or mock test scripts).
+			if !sawStreamJSON {
+				select {
+				case as.events <- core.Event{Type: core.EventText, Content: line}:
+				case <-as.ctx.Done():
+					return
+				}
 			}
 		}
 		if err != nil {
@@ -309,11 +430,153 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 	}
 }
 
+func isKnownAgyStreamEvent(eventType string) bool {
+	switch eventType {
+	case "init", "step_update", "result", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText *bool, finalResult **agyResultPayload, seenToolStart, seenToolDone map[int]bool) {
+	switch ev.Event {
+	case "init":
+		as.recordSessionID(ev.ConversationID)
+	case "step_update":
+		su := ev.StepUpdate
+		if su == nil {
+			return
+		}
+		if su.ConversationID != "" {
+			as.recordSessionID(su.ConversationID)
+		}
+		switch su.StepType {
+		case "agent_response":
+			if su.ThinkingDelta != "" {
+				select {
+				case as.events <- core.Event{Type: core.EventThinking, Content: su.ThinkingDelta}:
+				case <-as.ctx.Done():
+					return
+				}
+			}
+			if su.TextDelta != "" {
+				*streamedText = true
+				select {
+				case as.events <- core.Event{Type: core.EventText, Content: su.TextDelta}:
+				case <-as.ctx.Done():
+					return
+				}
+			}
+		case "tool":
+			toolName := su.ToolName
+			if toolName == "" && su.ToolInfo != nil {
+				toolName = su.ToolInfo.Name
+			}
+			state := strings.ToUpper(strings.TrimSpace(su.State))
+			if state == "ACTIVE" && !seenToolStart[su.StepIndex] {
+				seenToolStart[su.StepIndex] = true
+				var input string
+				if su.ToolInfo != nil {
+					input = formatStreamToolInput(su.ToolInfo.Parameters)
+				}
+				select {
+				case as.events <- core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}:
+				case <-as.ctx.Done():
+					return
+				}
+			} else if state == "DONE" && !seenToolDone[su.StepIndex] {
+				seenToolDone[su.StepIndex] = true
+				var output string
+				if su.ToolInfo != nil {
+					output = strings.TrimSpace(su.ToolInfo.Output)
+					if output == "" && strings.TrimSpace(su.ToolInfo.Error) != "" {
+						output = "Error: " + strings.TrimSpace(su.ToolInfo.Error)
+					}
+				}
+				if output != "" {
+					truncated := truncateRunes(output, 500)
+					select {
+					case as.events <- core.Event{Type: core.EventToolResult, ToolName: toolName, Content: truncated, ToolResult: truncated}:
+					case <-as.ctx.Done():
+						return
+					}
+				}
+			}
+		}
+	case "result":
+		if ev.Result != nil {
+			if ev.Result.ConversationID != "" {
+				as.recordSessionID(ev.Result.ConversationID)
+			}
+			*finalResult = ev.Result
+		}
+	}
+}
+
+func formatStreamToolInput(params map[string]any) string {
+	if len(params) == 0 {
+		return ""
+	}
+	for _, key := range []string{"CommandLine", "command", "Path", "path", "Query", "query", "Url", "url"} {
+		if v, ok := params[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return formatAgyToolInput(params)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func snapshotAntigravitySessions(workDir string) map[string]bool {
+	preEntries := make(map[string]bool)
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return preEntries
+	}
+
+	convDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversations")
+	if entries, err := os.ReadDir(convDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".db") {
+				preEntries["db:"+entry.Name()] = true
+			}
+		}
+	}
+
+	slug := antigravityProjectSlug(workDir)
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+	if entries, err := os.ReadDir(chatsDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".jsonl") {
+				preEntries["jsonl:"+entry.Name()] = true
+			}
+		}
+	}
+	return preEntries
+}
+
 func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sendStartedAt time.Time) string {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
+
+	// Prefer current Antigravity CLI storage: ~/.gemini/antigravity-cli/conversations/<id>.db
+	if sid := detectNewAntigravityDBSession(homeDir, as.workDir, preEntries, sendStartedAt); sid != "" {
+		return sid
+	}
+
+	// Legacy Gemini CLI-compatible layout: ~/.gemini/tmp/<slug>/chats/*.jsonl
 	slug := antigravityProjectSlug(as.workDir)
 	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
 
@@ -332,7 +595,7 @@ func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sen
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			continue
 		}
-		if preEntries[entry.Name()] {
+		if preEntries["jsonl:"+entry.Name()] || preEntries[entry.Name()] {
 			continue
 		}
 		info, err := entry.Info()
@@ -377,6 +640,78 @@ func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sen
 		return ""
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].diff == candidates[j].diff {
+			return candidates[i].modTime.After(candidates[j].modTime)
+		}
+		return candidates[i].diff < candidates[j].diff
+	})
+	return candidates[0].sessionID
+}
+
+func detectNewAntigravityDBSession(homeDir, workDir string, preEntries map[string]bool, sendStartedAt time.Time) string {
+	convDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversations")
+	entries, err := os.ReadDir(convDir)
+	if err != nil {
+		return ""
+	}
+
+	type candidate struct {
+		sessionID string
+		modTime   time.Time
+		diff      time.Duration
+		wsMatch   bool
+	}
+
+	var matchedWorkspaces map[string]bool
+	if sessions, err := listAntigravitySummarySessions(homeDir, workDir); err == nil && len(sessions) > 0 {
+		matchedWorkspaces = make(map[string]bool, len(sessions))
+		for _, s := range sessions {
+			matchedWorkspaces[s.ID] = true
+		}
+	}
+
+	var candidates []candidate
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".db") {
+			continue
+		}
+		if preEntries["db:"+entry.Name()] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		mod := info.ModTime()
+		if !sendStartedAt.IsZero() && mod.Before(sendStartedAt.Add(-2*time.Second)) {
+			continue
+		}
+		sid := strings.TrimSuffix(entry.Name(), ".db")
+		if sid == "" {
+			continue
+		}
+		diff := time.Duration(0)
+		if !sendStartedAt.IsZero() {
+			if mod.After(sendStartedAt) {
+				diff = mod.Sub(sendStartedAt)
+			} else {
+				diff = sendStartedAt.Sub(mod)
+			}
+		}
+		candidates = append(candidates, candidate{
+			sessionID: sid,
+			modTime:   mod,
+			diff:      diff,
+			wsMatch:   matchedWorkspaces[sid],
+		})
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].wsMatch != candidates[j].wsMatch {
+			return candidates[i].wsMatch
+		}
 		if candidates[i].diff == candidates[j].diff {
 			return candidates[i].modTime.After(candidates[j].modTime)
 		}

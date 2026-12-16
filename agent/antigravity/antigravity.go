@@ -3,10 +3,12 @@ package antigravity
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
+	_ "modernc.org/sqlite"
 )
 
 func init() {
@@ -227,11 +230,60 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listAntigravitySessions(a.workDir)
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+		return fmt.Errorf("invalid session id: %q", sessionID)
+	}
+
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
+
+	// Check current Antigravity CLI storage: ~/.gemini/antigravity-cli/{conversations/<id>.db,brain/<id>}
+	cliRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	dbPath := filepath.Join(cliRoot, "conversations", sessionID+".db")
+	brainPath := filepath.Join(cliRoot, "brain", sessionID)
+	_, dbErr := os.Stat(dbPath)
+	_, brainErr := os.Stat(brainPath)
+	if dbErr == nil || brainErr == nil {
+		a.mu.RLock()
+		cmdBin := a.cmd
+		extraArgs := append([]string{}, a.cliExtraArgs...)
+		a.mu.RUnlock()
+
+		if cmdBin != "" {
+			cleanCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			args := append(extraArgs, "conversations", "clean", "-y", sessionID)
+			cleanCmd := exec.CommandContext(cleanCtx, cmdBin, args...)
+			if out, err := cleanCmd.CombinedOutput(); err == nil {
+				if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
+					return nil
+				}
+			} else {
+				slog.Debug("antigravity: agy conversations clean failed, falling back to direct removal",
+					"session_id", sessionID, "error", err, "output", strings.TrimSpace(string(out)))
+			}
+		}
+
+		var removed bool
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if err := os.Remove(p); err == nil {
+				removed = true
+			}
+		}
+		if err := os.RemoveAll(brainPath); err == nil && brainErr == nil {
+			removed = true
+		}
+		if removed {
+			return nil
+		}
+		return fmt.Errorf("antigravity: failed to delete session %s", sessionID)
+	}
+
+	// Legacy Gemini CLI-compatible layout: ~/.gemini/tmp/<slug>/chats/*.jsonl
 	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
@@ -463,18 +515,42 @@ func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
 		return nil, fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
 
+	seen := make(map[string]bool)
+	var sessions []core.AgentSessionInfo
+
+	// Primary source: ~/.gemini/antigravity-cli/conversation_summaries.db
+	if dbSessions, err := listAntigravitySummarySessions(homeDir, workDir); err == nil {
+		for _, s := range dbSessions {
+			if !seen[s.ID] {
+				seen[s.ID] = true
+				sessions = append(sessions, s)
+			}
+		}
+	} else {
+		slog.Debug("antigravity: failed to read conversation_summaries.db", "error", err)
+	}
+
+	// Legacy Gemini CLI-compatible layout: ~/.gemini/tmp/<slug>/chats/*.jsonl
 	slug := antigravityProjectSlug(workDir)
 	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
 
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			sort.Slice(sessions, func(i, j int) bool {
+				return sessions[i].ModifiedAt.After(sessions[j].ModifiedAt)
+			})
+			return sessions, nil
+		}
+		if len(sessions) > 0 {
+			sort.Slice(sessions, func(i, j int) bool {
+				return sessions[i].ModifiedAt.After(sessions[j].ModifiedAt)
+			})
+			return sessions, nil
 		}
 		return nil, fmt.Errorf("antigravity: read chats dir: %w", err)
 	}
 
-	var sessions []core.AgentSessionInfo
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			continue
@@ -537,7 +613,7 @@ func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
 		}
 		_ = file.Close()
 
-		if sf.SessionID == "" || sf.Kind == "subagent" || !hasUserMsg {
+		if sf.SessionID == "" || sf.Kind == "subagent" || !hasUserMsg || seen[sf.SessionID] {
 			continue
 		}
 
@@ -553,6 +629,7 @@ func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
 			modTime = sf.StartTime
 		}
 
+		seen[sf.SessionID] = true
 		sessions = append(sessions, core.AgentSessionInfo{
 			ID:           sf.SessionID,
 			Summary:      summary,
@@ -566,4 +643,161 @@ func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
 	})
 
 	return sessions, nil
+}
+
+func listAntigravitySummarySessions(homeDir, workDir string) ([]core.AgentSessionInfo, error) {
+	dbPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	targetDir := normalizeWorkspacePath(workDir)
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(1000)",
+	}).String()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+
+	rows, err := db.Query(`
+		SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris
+		FROM conversation_summaries
+		WHERE COALESCE(parent_conversation_id, '') = ''
+		ORDER BY last_modified_time DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var sessions []core.AgentSessionInfo
+	for rows.Next() {
+		var (
+			id, title, preview, workspaceURIs string
+			stepCount                         int
+			rawModTime                        any
+		)
+		if err := rows.Scan(&id, &title, &preview, &stepCount, &rawModTime, &workspaceURIs); err != nil {
+			continue
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if targetDir != "" && !workspaceURIsMatch(workspaceURIs, targetDir) {
+			continue
+		}
+
+		summary := firstNonEmptyLine(title)
+		if summary == "" {
+			summary = firstNonEmptyLine(preview)
+		}
+		if summary == "" {
+			summary = id
+		}
+		if utf8.RuneCountInString(summary) > 60 {
+			summary = string([]rune(summary)[:60]) + "..."
+		}
+
+		sessions = append(sessions, core.AgentSessionInfo{
+			ID:           id,
+			Summary:      summary,
+			MessageCount: stepCount,
+			ModifiedAt:   parseAntigravityTimestamp(rawModTime),
+		})
+	}
+	return sessions, rows.Err()
+}
+
+func normalizeWorkspacePath(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return filepath.Clean(dir)
+}
+
+func workspaceURIsMatch(rawJSON, targetDir string) bool {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return false
+	}
+	var uris []string
+	if err := json.Unmarshal([]byte(rawJSON), &uris); err != nil {
+		return false
+	}
+	for _, rawURI := range uris {
+		u, err := url.Parse(strings.TrimSpace(rawURI))
+		if err != nil {
+			continue
+		}
+		path := u.Path
+		if u.Scheme == "" {
+			path = rawURI
+		}
+		if normalizeWorkspacePath(path) == targetDir {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, chunk := range strings.Split(strings.TrimSpace(s), "\n") {
+		chunk = strings.TrimSpace(chunk)
+		if chunk != "" {
+			return chunk
+		}
+	}
+	return ""
+}
+
+func parseAntigravityTimestamp(raw any) time.Time {
+	switch v := raw.(type) {
+	case time.Time:
+		return v
+	case string:
+		return parseAntigravityTimeString(v)
+	case []byte:
+		return parseAntigravityTimeString(string(v))
+	default:
+		return time.Time{}
+	}
+}
+
+func parseAntigravityTimeString(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
