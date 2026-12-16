@@ -1,6 +1,9 @@
 package antigravity
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -55,3 +58,59 @@ func TestGetModel_PrefersActiveProviderModel(t *testing.T) {
 		t.Fatalf("GetModel() = %q, want gemini-2.5-pro", got)
 	}
 }
+
+func TestParseAgyModelsOutput(t *testing.T) {
+	raw := "Fetching available models...\n" +
+		"gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+		"gemini-4-neon-high\tDuplicate\n" +
+		"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n" +
+		"invalid line without tab\n"
+	got := parseAgyModelsOutput(raw)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2: %+v", len(got), got)
+	}
+	if got[0].Name != "gemini-4-neon-high" || got[0].Desc != "Gemini 4 Neon (High)" {
+		t.Fatalf("got[0] = %+v", got[0])
+	}
+	if got[1].Name != "gemini-4-carbon-medium" || got[1].Desc != "Gemini 4 Carbon (Medium)" {
+		t.Fatalf("got[1] = %+v", got[1])
+	}
+}
+
+func TestAvailableModels_UsesCLIOutput(t *testing.T) {
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  printf 'Fetching available models...\\n'\n  printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n  printf 'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n'\nfi\n"
+	if err := os.WriteFile(cmdPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	a := &Agent{cmd: cmdPath, activeIdx: -1}
+	got := a.AvailableModels(context.Background())
+	if len(got) != 2 || got[0].Name != "gemini-4-neon-high" || got[1].Name != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("AvailableModels() = %+v", got)
+	}
+}
+
+func TestSkillDirs_IncludesAgentsAndGemini(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	workDir := filepath.Join(t.TempDir(), "ws")
+
+	a := &Agent{workDir: workDir}
+	dirs := a.SkillDirs()
+	want := []string{
+		filepath.Join(workDir, ".agents", "skills"),
+		filepath.Join(workDir, ".gemini", "skills"),
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".gemini", "skills"),
+	}
+	if len(dirs) != len(want) {
+		t.Fatalf("SkillDirs() = %v, want %v", dirs, want)
+	}
+	for i := range want {
+		if dirs[i] != want[i] {
+			t.Fatalf("SkillDirs()[%d] = %q, want %q", i, dirs[i], want[i])
+		}
+	}
+}
+

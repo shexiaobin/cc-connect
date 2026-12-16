@@ -2,7 +2,6 @@ package antigravity
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,10 +14,19 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+const (
+	agyMaxStderrBytes        = 64 * 1024
+	agyDefaultContextWindow  = 1_000_000
+	agyTranscriptTailMaxRead = 256 * 1024
+)
+
+var agyKillGrace = 2 * time.Second
 
 // antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
 type antigravitySession struct {
@@ -32,11 +40,15 @@ type antigravitySession struct {
 	events           chan core.Event
 	closeOnce        sync.Once
 	chatID           atomic.Value // stores string
+	runtimeModel     atomic.Value // stores string from init/transcript
 	ctx              context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 	alive            atomic.Bool
 	permissionBridge *agyPermissionBridge
+
+	usageMu   sync.RWMutex
+	lastUsage *core.ContextUsage
 }
 
 func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
@@ -81,9 +93,21 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	// session on first turn even when stream-json output is unavailable.
 	preEntries := snapshotAntigravitySessions(as.workDir)
 
-	// Save images and files into the workspace
-	attachDir := filepath.Join(as.workDir, ".cc-connect", "attachments")
-	if (len(images) > 0 || len(files) > 0) && os.MkdirAll(attachDir, 0o755) != nil {
+	// Save images and files into the workspace without overwriting earlier turns.
+	attachMessageID := strings.TrimSpace(messageID)
+	if attachMessageID == "" && (len(images) > 0 || len(files) > 0) {
+		attachMessageID = fmt.Sprintf("agy_%d", time.Now().UnixNano())
+	}
+
+	absWorkDir, err := filepath.Abs(as.workDir)
+	if err != nil {
+		absWorkDir = as.workDir
+	}
+	attachDir := filepath.Join(absWorkDir, ".cc-connect", "attachments")
+	if safeMid := sanitizeAttachmentSegment(attachMessageID); safeMid != "" {
+		attachDir = filepath.Join(attachDir, safeMid)
+	}
+	if len(images) > 0 && os.MkdirAll(attachDir, 0o755) != nil {
 		attachDir = os.TempDir()
 	}
 
@@ -98,7 +122,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		case "image/webp":
 			ext = ".webp"
 		}
-		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
+		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixNano(), i, ext)
 		fpath := filepath.Join(attachDir, fname)
 		if err := os.WriteFile(fpath, img.Data, 0o600); err == nil {
 			imageRefs = append(imageRefs, fpath)
@@ -106,15 +130,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	}
 
 	var fileRefs []string
-	for i, f := range files {
-		fname := filepath.Base(f.FileName)
-		if fname == "" || fname == "." || fname == ".." {
-			fname = fmt.Sprintf("file_%d_%d", time.Now().UnixMilli(), i)
-		}
-		fpath := filepath.Join(attachDir, fname)
-		if err := os.WriteFile(fpath, f.Data, 0o600); err == nil {
-			fileRefs = append(fileRefs, fpath)
-		}
+	if len(files) > 0 {
+		fileRefs = core.SaveFilesToDisk(as.workDir, attachMessageID, files)
 	}
 
 	chatID := as.CurrentSessionID()
@@ -129,19 +146,13 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		fullPrompt += "\n\n[Attached images saved at: " + strings.Join(imageRefs, ", ") + "]"
 	}
 	if len(fileRefs) > 0 {
-		if fullPrompt == "" {
-			fullPrompt = "Please analyze the attached file(s)."
-		}
-		fullPrompt += "\n\n[Attached files saved at: " + strings.Join(fileRefs, ", ") + "]"
+		fullPrompt = core.AppendFileRefs(fullPrompt, fileRefs)
 	}
 	agyConfigDir := ""
 	if as.permissionBridge != nil {
 		agyConfigDir = as.permissionBridge.AgyConfigDir()
 	}
 	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, fullPrompt)
-	if strings.TrimSpace(as.model) != "" {
-		slog.Warn("antigravitySession: model is configured but ignored because agy does not support --model yet", "model", as.model)
-	}
 
 	var ctx context.Context
 	var cancel context.CancelFunc
@@ -160,7 +171,14 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 
 	slog.Debug("antigravitySession: launching", "resume", isResume, "args", core.RedactArgs(args))
 	cmd := exec.CommandContext(ctx, as.cmd, args...)
-	cmd.WaitDelay = 1 * time.Second
+	turnDone := make(chan struct{})
+	grace := agyKillGrace
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error {
+		go terminateAgyProcess(cmd, turnDone, grace)
+		return nil
+	}
+	cmd.WaitDelay = grace + time.Second
 	cmd.Dir = as.workDir
 	env := os.Environ()
 	if len(as.extraEnv) > 0 {
@@ -178,8 +196,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("antigravitySession: stdout pipe: %w", err)
 	}
 
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newCappedTailBuffer(agyMaxStderrBytes)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("antigravitySession: start: %w", err)
@@ -189,7 +207,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, fileRefs...), preEntries, time.Now())
+		as.readLoop(ctx, cmd, stdout, stderrBuf, turnDone, preEntries, time.Now())
 	}()
 
 	return nil
@@ -206,6 +224,9 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	if !hasOutputFormatFlag(as.extraArgs) {
 		args = append(args, "--output-format", "stream-json")
 	}
+	if model := strings.TrimSpace(as.model); model != "" && !hasModelFlag(as.extraArgs) {
+		args = append(args, "--model", model)
+	}
 	if isResume {
 		args = append(args, "--conversation", chatID)
 	}
@@ -213,19 +234,107 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	case "yolo":
 		args = append(args, "--dangerously-skip-permissions")
 	case "plan":
-		args = append(args, "--sandbox")
+		if !hasModeFlag(as.extraArgs) {
+			args = append(args, "--mode", "plan")
+		}
 	}
 	args = append(args, "-p", fullPrompt)
 	return args
 }
 
 func hasOutputFormatFlag(args []string) bool {
+	return hasNamedFlag(args, "--output-format")
+}
+
+func hasModelFlag(args []string) bool {
+	return hasNamedFlag(args, "--model") || hasNamedFlag(args, "-m")
+}
+
+func hasModeFlag(args []string) bool {
+	return hasNamedFlag(args, "--mode")
+}
+
+func hasNamedFlag(args []string, flag string) bool {
+	prefix := flag + "="
 	for _, arg := range args {
-		if arg == "--output-format" || strings.HasPrefix(arg, "--output-format=") {
+		if arg == flag || strings.HasPrefix(arg, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func sanitizeAttachmentSegment(seg string) string {
+	seg = strings.TrimSpace(seg)
+	if seg == "" || seg == "." || seg == ".." {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range seg {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	cleaned := strings.Trim(b.String(), "._")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
+}
+
+func terminateAgyProcess(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+	_ = signalProcessGroup(cmd, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(grace):
+	}
+	_ = forceKillCmd(cmd)
+}
+
+type cappedTailBuffer struct {
+	mu        sync.Mutex
+	maxBytes  int
+	buf       []byte
+	truncated bool
+}
+
+func newCappedTailBuffer(maxBytes int) *cappedTailBuffer {
+	return &cappedTailBuffer{maxBytes: maxBytes}
+}
+
+func (b *cappedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxBytes <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.maxBytes {
+		b.buf = append(b.buf[:0], p[len(p)-b.maxBytes:]...)
+		b.truncated = true
+		return len(p), nil
+	}
+	excess := len(b.buf) + len(p) - b.maxBytes
+	if excess > 0 {
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:len(b.buf)-excess]
+		b.truncated = true
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *cappedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buf) == 0 {
+		return ""
+	}
+	if b.truncated {
+		return "...(stderr truncated)\n" + string(b.buf)
+	}
+	return string(b.buf)
 }
 
 type agyUsage struct {
@@ -263,11 +372,18 @@ type agyResultPayload struct {
 	Usage          *agyUsage `json:"usage"`
 }
 
+type agyInitPayload struct {
+	Model string `json:"model"`
+}
+
 type agyStreamEvent struct {
 	Event          string            `json:"event"`
 	ConversationID string            `json:"conversation_id"`
+	Init           *agyInitPayload   `json:"init"`
 	StepUpdate     *agyStepUpdate    `json:"step_update"`
 	Result         *agyResultPayload `json:"result"`
+	Error          json.RawMessage   `json:"error"`
+	Message        string            `json:"message"`
 }
 
 func (as *antigravitySession) recordSessionID(sid string) {
@@ -293,6 +409,9 @@ type agyTurnState struct {
 	streamedText      bool
 	textSinceLastTool bool
 	finalResult       *agyResultPayload
+	lastStepUsage     *agyUsage
+	streamErr         string
+	readErr           error
 	seenToolStart     map[int]bool
 	seenToolDone      map[int]bool
 	prevStepStatus    map[string]string
@@ -423,16 +542,20 @@ func formatUpdateStepsProgress(steps []agyProgressStep, prev map[string]string) 
 	return strings.Join(lines, "\n")
 }
 
-func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries map[string]bool, sendStartedAt time.Time) {
+func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *cappedTailBuffer, turnDone chan struct{}, preEntries map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
+
+	var closeDoneOnce sync.Once
+	closeTurnDone := func() {
+		closeDoneOnce.Do(func() {
+			close(turnDone)
+		})
+	}
 
 	st := newAgyTurnState()
 
 	defer func() {
-		for _, f := range tempFiles {
-			_ = os.Remove(f)
-		}
-
+		closeTurnDone()
 		err := cmd.Wait()
 
 		// Detect conversation ID if this was the first turn of a fresh session
@@ -459,32 +582,39 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 				errMsg = "antigravity turn failed"
 			}
 			resultErr = fmt.Errorf("%s", errMsg)
+		} else if st.streamErr != "" {
+			resultErr = fmt.Errorf("%s", st.streamErr)
+		} else if st.readErr != nil {
+			resultErr = st.readErr
 		}
 
+		var emitErr error
 		if err != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
 			if stderrMsg != "" {
 				slog.Error("antigravitySession: process failed", "error", err, "stderr", stderrMsg)
-				if resultErr == nil {
-					resultErr = fmt.Errorf("%s", stderrMsg)
-				}
-				select {
-				case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}:
-				case <-as.ctx.Done():
-				}
+				emitErr = fmt.Errorf("%s", stderrMsg)
 			} else if resultErr != nil {
 				slog.Error("antigravitySession: turn failed", "error", resultErr)
-				select {
-				case as.events <- core.Event{Type: core.EventError, Error: resultErr}:
-				case <-as.ctx.Done():
+				emitErr = resultErr
+			} else if as.ctx.Err() == nil {
+				if ctx.Err() != nil {
+					emitErr = fmt.Errorf("antigravity turn failed: %w", ctx.Err())
+				} else {
+					emitErr = fmt.Errorf("antigravity process exited: %w", err)
 				}
 			}
 		} else if resultErr != nil {
 			slog.Error("antigravitySession: result error", "error", resultErr)
+			emitErr = resultErr
+		}
+
+		if emitErr != nil {
 			select {
-			case as.events <- core.Event{Type: core.EventError, Error: resultErr}:
+			case as.events <- core.Event{Type: core.EventError, Error: emitErr}:
 			case <-as.ctx.Done():
 			}
+			return
 		}
 
 		// Ensure the final response text is surfaced if tools ran and no trailing
@@ -496,23 +626,21 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 		}
 
+		usage := as.resolveTurnContextUsage(sid, st)
+		as.storeContextUsage(usage)
+
 		resEvt := core.Event{
 			Type:      core.EventResult,
 			SessionID: sid,
 			Done:      true,
-			Error:     resultErr,
 		}
-		if st.finalResult != nil {
-			if st.finalResult.Response != "" {
-				resEvt.Content = st.finalResult.Response
-			}
-			if st.finalResult.Usage != nil {
-				resEvt.InputTokens = st.finalResult.Usage.InputTokens
-				resEvt.OutputTokens = st.finalResult.Usage.OutputTokens
-				resEvt.CacheReadInputTokens = st.finalResult.Usage.CacheReadTokens
-			}
-		} else if !st.streamedText && resultErr != nil {
-			resEvt.Content = resultErr.Error()
+		if st.finalResult != nil && st.finalResult.Response != "" {
+			resEvt.Content = st.finalResult.Response
+		}
+		if usage != nil {
+			resEvt.InputTokens = usage.InputTokens
+			resEvt.OutputTokens = usage.OutputTokens
+			resEvt.CacheReadInputTokens = usage.CachedInputTokens
 		}
 
 		// Finalize turn.
@@ -540,10 +668,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 					if err != nil {
 						if err != io.EOF && !strings.Contains(err.Error(), "file already closed") {
 							slog.Error("antigravitySession: read error", "error", err)
-							select {
-							case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
-							case <-as.ctx.Done():
-							}
+							st.readErr = fmt.Errorf("read stdout: %w", err)
 						}
 						return
 					}
@@ -563,10 +688,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		if err != nil {
 			if err != io.EOF && !strings.Contains(err.Error(), "file already closed") {
 				slog.Error("antigravitySession: read error", "error", err)
-				select {
-				case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
-				case <-as.ctx.Done():
-				}
+				st.readErr = fmt.Errorf("read stdout: %w", err)
 			}
 			return
 		}
@@ -604,6 +726,9 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, st *agyTurnS
 	switch ev.Event {
 	case "init":
 		as.recordSessionID(ev.ConversationID)
+		if ev.Init != nil && strings.TrimSpace(ev.Init.Model) != "" {
+			as.runtimeModel.Store(strings.TrimSpace(ev.Init.Model))
+		}
 	case "step_update":
 		su := ev.StepUpdate
 		if su == nil {
@@ -611,6 +736,10 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, st *agyTurnS
 		}
 		if su.ConversationID != "" {
 			as.recordSessionID(su.ConversationID)
+		}
+		if su.Usage != nil {
+			usageCopy := *su.Usage
+			st.lastStepUsage = &usageCopy
 		}
 		switch su.StepType {
 		case "agent_response":
@@ -692,7 +821,179 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, st *agyTurnS
 			}
 			st.finalResult = ev.Result
 		}
+	case "error":
+		if msg := extractAgyStreamError(ev); msg != "" {
+			st.streamErr = msg
+		} else {
+			st.streamErr = "antigravity stream error"
+		}
 	}
+}
+
+func extractAgyStreamError(ev *agyStreamEvent) string {
+	if ev == nil {
+		return ""
+	}
+	if len(ev.Error) > 0 {
+		var strErr string
+		if json.Unmarshal(ev.Error, &strErr) == nil && strings.TrimSpace(strErr) != "" {
+			return strings.TrimSpace(strErr)
+		}
+		var objErr struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal(ev.Error, &objErr) == nil {
+			if msg := strings.TrimSpace(objErr.Message); msg != "" {
+				return msg
+			}
+			if msg := strings.TrimSpace(objErr.Error); msg != "" {
+				return msg
+			}
+		}
+	}
+	return strings.TrimSpace(ev.Message)
+}
+
+func antigravityContextWindow(model string) int {
+	return agyDefaultContextWindow
+}
+
+func contextUsageFromAgyUsage(u *agyUsage, model string) *core.ContextUsage {
+	if u == nil {
+		return nil
+	}
+	used := u.InputTokens + u.CacheReadTokens
+	total := used + u.OutputTokens
+	if used <= 0 && u.TotalTokens > 0 {
+		used = u.TotalTokens
+		total = u.TotalTokens
+	}
+	return &core.ContextUsage{
+		UsedTokens:        used,
+		TotalTokens:       total,
+		InputTokens:       u.InputTokens,
+		CachedInputTokens: u.CacheReadTokens,
+		OutputTokens:      u.OutputTokens,
+		ContextWindow:     antigravityContextWindow(model),
+	}
+}
+
+func (as *antigravitySession) resolveTurnContextUsage(sid string, st *agyTurnState) *core.ContextUsage {
+	if sid != "" {
+		if homeDir, err := os.UserHomeDir(); err == nil {
+			if usage, tModel := readLatestTranscriptUsage(homeDir, sid); usage != nil {
+				if tModel != "" && as.GetModel() == "" {
+					as.runtimeModel.Store(tModel)
+				}
+				return usage
+			}
+		}
+	}
+	model := as.GetModel()
+	if st.lastStepUsage != nil {
+		return contextUsageFromAgyUsage(st.lastStepUsage, model)
+	}
+	if st.finalResult != nil && st.finalResult.Usage != nil {
+		return contextUsageFromAgyUsage(st.finalResult.Usage, model)
+	}
+	return nil
+}
+
+func readLatestTranscriptUsage(homeDir, conversationID string) (*core.ContextUsage, string) {
+	if strings.TrimSpace(homeDir) == "" || strings.TrimSpace(conversationID) == "" {
+		return nil, ""
+	}
+	path := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", conversationID, ".system_generated", "logs", "transcript.jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, ""
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil, ""
+	}
+	offset := int64(0)
+	if info.Size() > agyTranscriptTailMaxRead {
+		offset = info.Size() - agyTranscriptTailMaxRead
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil, ""
+		}
+	}
+
+	reader := bufio.NewReader(f)
+	if offset > 0 {
+		// Discard partial line when seeking into the middle of the file.
+		if _, err := reader.ReadString('\n'); err != nil && err != io.EOF {
+			return nil, ""
+		}
+	}
+
+	var (
+		latest      *core.ContextUsage
+		latestModel string
+	)
+	for {
+		line, readErr := reader.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && strings.HasPrefix(trimmed, "{") {
+			var rec struct {
+				Type            string `json:"type"`
+				Model           string `json:"model"`
+				InputTokens     int    `json:"input_tokens"`
+				CacheReadTokens int    `json:"cache_read_tokens"`
+				OutputTokens    int    `json:"output_tokens"`
+			}
+			if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.Type == "PLANNER_RESPONSE" &&
+				(rec.InputTokens > 0 || rec.CacheReadTokens > 0) {
+				model := strings.TrimSpace(rec.Model)
+				used := rec.InputTokens + rec.CacheReadTokens
+				latest = &core.ContextUsage{
+					UsedTokens:        used,
+					TotalTokens:       used + rec.OutputTokens,
+					InputTokens:       rec.InputTokens,
+					CachedInputTokens: rec.CacheReadTokens,
+					OutputTokens:      rec.OutputTokens,
+					ContextWindow:     antigravityContextWindow(model),
+				}
+				latestModel = model
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return latest, latestModel
+}
+
+func (as *antigravitySession) storeContextUsage(usage *core.ContextUsage) {
+	as.usageMu.Lock()
+	defer as.usageMu.Unlock()
+	if usage == nil {
+		as.lastUsage = nil
+		return
+	}
+	copyUsage := *usage
+	as.lastUsage = &copyUsage
+}
+
+func (as *antigravitySession) GetContextUsage() *core.ContextUsage {
+	as.usageMu.RLock()
+	defer as.usageMu.RUnlock()
+	if as.lastUsage == nil {
+		return nil
+	}
+	copyUsage := *as.lastUsage
+	return &copyUsage
+}
+
+func (as *antigravitySession) GetModel() string {
+	if v, ok := as.runtimeModel.Load().(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(as.model)
 }
 
 func formatStreamToolInput(params map[string]any) string {

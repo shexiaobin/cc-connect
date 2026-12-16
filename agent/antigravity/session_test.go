@@ -76,7 +76,7 @@ func TestSession_ContinueSessionTreatedAsFresh(t *testing.T) {
 }
 
 func TestBuildAntigravityArgs_PromptAtEnd(t *testing.T) {
-	s, _ := newAntigravitySession(context.Background(), "echo", []string{"--verbose"}, "/tmp", "", "default", "", nil, 0)
+	s, _ := newAntigravitySession(context.Background(), "echo", []string{"--verbose"}, "/tmp", "gemini-4-neon-high", "default", "", nil, 0)
 	args := s.buildAntigravityArgs("sid-1", true, "plan", "/tmp/agy-config", "What is 1+1?")
 	if len(args) < 2 {
 		t.Fatalf("args too short: %v", args)
@@ -84,8 +84,11 @@ func TestBuildAntigravityArgs_PromptAtEnd(t *testing.T) {
 	if args[len(args)-2] != "-p" || args[len(args)-1] != "What is 1+1?" {
 		t.Fatalf("expected prompt to be final '-p <prompt>', got: %v", args)
 	}
-	if !contains(args, "--sandbox") {
-		t.Fatalf("expected --sandbox in args, got: %v", args)
+	if !contains(args, "--mode") || !contains(args, "plan") {
+		t.Fatalf("expected --mode plan in args, got: %v", args)
+	}
+	if contains(args, "--sandbox") {
+		t.Fatalf("did not expect legacy --sandbox in plan mode args, got: %v", args)
 	}
 	if !contains(args, "--gemini_dir=/tmp/agy-config") || !contains(args, "--print-timeout=24h") {
 		t.Fatalf("expected isolated Agy config and extended print timeout, got: %v", args)
@@ -93,11 +96,28 @@ func TestBuildAntigravityArgs_PromptAtEnd(t *testing.T) {
 	if !contains(args, "--verbose") {
 		t.Fatalf("expected configured extra args, got: %v", args)
 	}
-	if contains(args, "-m") || contains(args, "--model") {
-		t.Fatalf("did not expect model flags in args, got: %v", args)
+	if !contains(args, "--model") || !contains(args, "gemini-4-neon-high") {
+		t.Fatalf("expected --model gemini-4-neon-high in args, got: %v", args)
 	}
 	if !contains(args, "--output-format") || !contains(args, "stream-json") {
 		t.Fatalf("expected --output-format stream-json in args, got: %v", args)
+	}
+
+	// Extra args specifying --model and --mode should not be duplicated.
+	s2, _ := newAntigravitySession(context.Background(), "echo", []string{"--model=custom-m", "--mode=accept-edits"}, "/tmp", "gemini-4-neon-high", "plan", "", nil, 0)
+	args2 := s2.buildAntigravityArgs("", false, "plan", "", "hi")
+	modelFlags := 0
+	modeFlags := 0
+	for _, a := range args2 {
+		if a == "--model" || strings.HasPrefix(a, "--model=") || a == "-m" {
+			modelFlags++
+		}
+		if a == "--mode" || strings.HasPrefix(a, "--mode=") {
+			modeFlags++
+		}
+	}
+	if modelFlags != 1 || modeFlags != 1 {
+		t.Fatalf("expected 1 model flag and 1 mode flag, got model=%d mode=%d in %v", modelFlags, modeFlags, args2)
 	}
 }
 
@@ -364,6 +384,35 @@ func TestListAndDeleteAntigravitySummarySessions(t *testing.T) {
 	}
 	if _, err := os.Stat(brainDir); !os.IsNotExist(err) {
 		t.Fatalf("brain/conv-1 should be deleted, stat err = %v", err)
+	}
+	remaining, err := listAntigravitySessions(workDir)
+	if err != nil {
+		t.Fatalf("listAntigravitySessions after delete: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining sessions in summary DB after DeleteSession, got %+v", remaining)
+	}
+
+	// Verify DeleteSession forwards configEnv when invoking `agy conversations clean`.
+	envOut := filepath.Join(t.TempDir(), "clean.env")
+	fakeClean := filepath.Join(t.TempDir(), "fake-clean.sh")
+	cleanScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$AGY_TEST_PROXY\" > %q\nrm -f %q\n", envOut, filepath.Join(convDir, "conv-2.db"))
+	if err := os.WriteFile(fakeClean, []byte(cleanScript), 0o755); err != nil {
+		t.Fatalf("WriteFile fake-clean: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "conv-2.db"), []byte("db2"), 0o600); err != nil {
+		t.Fatalf("WriteFile conv-2.db: %v", err)
+	}
+	agent2 := &Agent{workDir: workDir, cmd: fakeClean, configEnv: []string{"AGY_TEST_PROXY=http://127.0.0.1:7890"}}
+	if err := agent2.DeleteSession(context.Background(), "conv-2"); err != nil {
+		t.Fatalf("DeleteSession(conv-2): %v", err)
+	}
+	gotEnv, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read clean.env: %v", err)
+	}
+	if strings.TrimSpace(string(gotEnv)) != "http://127.0.0.1:7890" {
+		t.Fatalf("clean env AGY_TEST_PROXY = %q, want http://127.0.0.1:7890", strings.TrimSpace(string(gotEnv)))
 	}
 }
 
@@ -710,6 +759,250 @@ func TestAntigravitySession_FinalResponseGuardAfterTools(t *testing.T) {
 		if texts[i] != wantTexts[i] {
 			t.Fatalf("texts[%d] = %q, want %q", i, texts[i], wantTexts[i])
 		}
+	}
+}
+
+func TestAntigravitySession_StreamErrorAndProcessErrorNoTrailingResult(t *testing.T) {
+	t.Run("stream error event without result", func(t *testing.T) {
+		events := runFakeStreamTurnUntilClose(t, []string{
+			`{"event":"init","conversation_id":"conv-err-1"}`,
+			`{"event":"error","error":{"message":"quota exceeded"}}`,
+		})
+		assertSingleErrorWithoutResult(t, events, "quota exceeded")
+	})
+
+	t.Run("result error status does not double-emit EventResult", func(t *testing.T) {
+		events := runFakeStreamTurnUntilClose(t, []string{
+			`{"event":"init","conversation_id":"conv-err-2"}`,
+			`{"event":"result","result":{"conversation_id":"conv-err-2","status":"ERROR","error":"upstream 502"}}`,
+		})
+		assertSingleErrorWithoutResult(t, events, "upstream 502")
+	})
+}
+
+func runFakeStreamTurnUntilClose(t *testing.T, streamLines []string) []core.Event {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy-err.sh")
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\ncat <<'__AGY_ERR_EOF__'\n")
+	for _, line := range streamLines {
+		script.WriteString(line)
+		script.WriteByte('\n')
+	}
+	script.WriteString("__AGY_ERR_EOF__\n")
+	if err := os.WriteFile(cmdPath, []byte(script.String()), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	s, err := newAntigravitySession(context.Background(), cmdPath, nil, workDir, "", "yolo", "", nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("newAntigravitySession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send("test", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var events []core.Event
+	deadline := time.After(5 * time.Second)
+	var afterErr <-chan time.Time
+	for {
+		select {
+		case ev := <-s.Events():
+			events = append(events, ev)
+			if ev.Type == core.EventError && afterErr == nil {
+				afterErr = time.After(200 * time.Millisecond)
+			}
+			if ev.Type == core.EventResult {
+				return events
+			}
+		case <-afterErr:
+			return events
+		case <-deadline:
+			return events
+		}
+	}
+}
+
+func assertSingleErrorWithoutResult(t *testing.T, events []core.Event, wantSubstr string) {
+	t.Helper()
+	var errCount, resCount int
+	var errText string
+	for _, ev := range events {
+		if ev.Type == core.EventError {
+			errCount++
+			if ev.Error != nil {
+				errText = ev.Error.Error()
+			}
+		}
+		if ev.Type == core.EventResult {
+			resCount++
+		}
+	}
+	if errCount != 1 || !strings.Contains(errText, wantSubstr) {
+		t.Fatalf("expected 1 EventError containing %q, got count=%d text=%q (events=%+v)", wantSubstr, errCount, errText, events)
+	}
+	if resCount != 0 {
+		t.Fatalf("expected 0 EventResult after EventError, got %d (events=%+v)", resCount, events)
+	}
+}
+
+func TestAntigravitySession_ContextUsageAndRuntimeModel(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	workDir := t.TempDir()
+
+	sid := "conv-ctx-1"
+	logDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Multi-step transcript: last PLANNER_RESPONSE represents the active context window load.
+	transcript := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":5000,"cache_read_tokens":40000,"output_tokens":300}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":2200,"cache_read_tokens":330000,"output_tokens":950}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcript), 0o600); err != nil {
+		t.Fatalf("WriteFile transcript: %v", err)
+	}
+
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy-ctx.sh")
+	script := "#!/bin/sh\n" +
+		`printf '{"event":"init","conversation_id":"conv-ctx-1","init":{"model":"gemini-4-neon-high"}}\n'` + "\n" +
+		`printf '{"event":"step_update","step_update":{"conversation_id":"conv-ctx-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Done"}}\n'` + "\n" +
+		`printf '{"event":"result","result":{"conversation_id":"conv-ctx-1","status":"SUCCESS","response":"Done","usage":{"input_tokens":999999,"output_tokens":1250,"cache_read_tokens":370000}}}\n'` + "\n"
+	if err := os.WriteFile(cmdPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	s, err := newAntigravitySession(context.Background(), cmdPath, nil, workDir, "gemini-4-neon-high", "yolo", "", nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("newAntigravitySession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send("check", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var res core.Event
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-s.Events():
+			if ev.Type == core.EventResult && ev.Done {
+				res = ev
+				goto done
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for EventResult")
+		}
+	}
+done:
+	if gotModel := s.GetModel(); gotModel != "gemini-4-neon-high" {
+		t.Fatalf("GetModel() = %q, want gemini-4-neon-high", gotModel)
+	}
+	usage := s.GetContextUsage()
+	if usage == nil {
+		t.Fatal("GetContextUsage() = nil")
+	}
+	if usage.InputTokens != 2200 || usage.CachedInputTokens != 330000 || usage.UsedTokens != 332200 || usage.ContextWindow != 1_000_000 {
+		t.Fatalf("unexpected GetContextUsage() = %+v", usage)
+	}
+	if res.InputTokens != 2200 || res.CacheReadInputTokens != 330000 {
+		t.Fatalf("unexpected result tokens: in=%d cache=%d", res.InputTokens, res.CacheReadInputTokens)
+	}
+}
+
+func TestAntigravitySession_AttachmentsPersistAcrossTurnsWithoutOverwrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	promptsFile := filepath.Join(t.TempDir(), "prompts.log")
+
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy-attach.sh")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-att\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}\\n'\n", promptsFile)
+	if err := os.WriteFile(cmdPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	s, err := newAntigravitySession(context.Background(), cmdPath, nil, workDir, "", "yolo", "", nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("newAntigravitySession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	waitResult := func() {
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-s.Events():
+				if ev.Type == core.EventResult && ev.Done {
+					return
+				}
+			case <-deadline:
+				t.Fatal("timeout waiting for EventResult")
+			}
+		}
+	}
+
+	err = s.Send("turn 1", "msg-1",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("png-1")}},
+		[]core.FileAttachment{{FileName: "report.csv", Data: []byte("a,b\n1,2\n")}},
+	)
+	if err != nil {
+		t.Fatalf("Send turn 1: %v", err)
+	}
+	waitResult()
+
+	err = s.Send("turn 2", "msg-2",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("png-2")}},
+		[]core.FileAttachment{{FileName: "report.csv", Data: []byte("a,b\n3,4\n")}},
+	)
+	if err != nil {
+		t.Fatalf("Send turn 2: %v", err)
+	}
+	waitResult()
+
+	f1 := filepath.Join(workDir, ".cc-connect", "attachments", "msg-1", "report.csv")
+	f2 := filepath.Join(workDir, ".cc-connect", "attachments", "msg-2", "report.csv")
+	d1, err := os.ReadFile(f1)
+	if err != nil || string(d1) != "a,b\n1,2\n" {
+		t.Fatalf("turn 1 file missing or overwritten: err=%v data=%q", err, string(d1))
+	}
+	d2, err := os.ReadFile(f2)
+	if err != nil || string(d2) != "a,b\n3,4\n" {
+		t.Fatalf("turn 2 file missing or wrong: err=%v data=%q", err, string(d2))
+	}
+
+	imgs1, _ := filepath.Glob(filepath.Join(workDir, ".cc-connect", "attachments", "msg-1", "img_*.png"))
+	imgs2, _ := filepath.Glob(filepath.Join(workDir, ".cc-connect", "attachments", "msg-2", "img_*.png"))
+	if len(imgs1) != 1 || len(imgs2) != 1 {
+		t.Fatalf("expected persisted images across turns, got imgs1=%v imgs2=%v", imgs1, imgs2)
+	}
+}
+
+func TestCappedTailBuffer_RetainsTailAndCapsSize(t *testing.T) {
+	b := newCappedTailBuffer(10)
+	_, _ = b.Write([]byte("12345"))
+	if got := b.String(); got != "12345" {
+		t.Fatalf("String() = %q, want 12345", got)
+	}
+	_, _ = b.Write([]byte("67890ABCDE"))
+	got := b.String()
+	want := "...(stderr truncated)\n67890ABCDE"
+	if got != want {
+		t.Fatalf("String() = %q, want %q", got, want)
+	}
+
+	_, _ = b.Write([]byte("XY"))
+	got = b.String()
+	want = "...(stderr truncated)\n890ABCDEXY"
+	if got != want {
+		t.Fatalf("String() after small append = %q, want %q", got, want)
 	}
 }
 

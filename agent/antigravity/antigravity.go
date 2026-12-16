@@ -139,15 +139,72 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		return models
+	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
 		return models
 	}
 	return []core.ModelOption{
+		{Name: "gemini-4-neon-high", Desc: "Gemini 4 Neon (High)"},
+		{Name: "gemini-4-neon-medium", Desc: "Gemini 4 Neon (Medium)"},
+		{Name: "gemini-4-carbon-high", Desc: "Gemini 4 Carbon (High)"},
+		{Name: "gemini-4-hydrogen-high", Desc: "Gemini 4 Hydrogen (High)"},
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
 		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
 		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
 		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
 	}
+}
+
+func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cmdBin := a.cmd
+	extraArgs := append([]string{}, a.cliExtraArgs...)
+	env := make([]string, 0, len(a.configEnv)+len(a.sessionEnv))
+	env = append(env, a.configEnv...)
+	env = append(env, a.providerEnvLocked()...)
+	env = append(env, a.sessionEnv...)
+	a.mu.RUnlock()
+
+	if strings.TrimSpace(cmdBin) == "" {
+		return nil
+	}
+
+	cliCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	args := append(extraArgs, "models")
+	cmd := exec.CommandContext(cliCtx, cmdBin, args...)
+	if len(env) > 0 {
+		cmd.Env = core.MergeEnv(os.Environ(), env)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		slog.Debug("antigravity: failed to list models via CLI", "error", err)
+		return nil
+	}
+	return parseAgyModelsOutput(string(out))
+}
+
+func parseAgyModelsOutput(output string) []core.ModelOption {
+	var models []core.ModelOption
+	seen := make(map[string]bool)
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || !strings.Contains(line, "\t") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		id := strings.TrimSpace(parts[0])
+		if id == "" || strings.ContainsAny(id, " \t\r") || seen[id] {
+			continue
+		}
+		seen[id] = true
+		desc := strings.TrimSpace(parts[1])
+		models = append(models, core.ModelOption{Name: id, Desc: desc})
+	}
+	return models
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
@@ -251,6 +308,10 @@ func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 		a.mu.RLock()
 		cmdBin := a.cmd
 		extraArgs := append([]string{}, a.cliExtraArgs...)
+		env := make([]string, 0, len(a.configEnv)+len(a.sessionEnv))
+		env = append(env, a.configEnv...)
+		env = append(env, a.providerEnvLocked()...)
+		env = append(env, a.sessionEnv...)
 		a.mu.RUnlock()
 
 		if cmdBin != "" {
@@ -258,6 +319,9 @@ func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 			defer cancel()
 			args := append(extraArgs, "conversations", "clean", "-y", sessionID)
 			cleanCmd := exec.CommandContext(cleanCtx, cmdBin, args...)
+			if len(env) > 0 {
+				cleanCmd.Env = core.MergeEnv(os.Environ(), env)
+			}
 			if out, err := cleanCmd.CombinedOutput(); err == nil {
 				if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
 					return nil
@@ -275,6 +339,9 @@ func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 			}
 		}
 		if err := os.RemoveAll(brainPath); err == nil && brainErr == nil {
+			removed = true
+		}
+		if deleteAntigravitySummaryRow(homeDir, sessionID) {
 			removed = true
 		}
 		if removed {
@@ -359,9 +426,24 @@ func (a *Agent) SkillDirs() []string {
 	if err != nil {
 		absDir = a.workDir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "skills")}
+	candidates := []string{
+		filepath.Join(absDir, ".agents", "skills"),
+		filepath.Join(absDir, ".gemini", "skills"),
+	}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "skills"))
+		candidates = append(candidates,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".gemini", "skills"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	dirs := make([]string, 0, len(candidates))
+	for _, d := range candidates {
+		cleaned := filepath.Clean(d)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			dirs = append(dirs, cleaned)
+		}
 	}
 	return dirs
 }
@@ -715,6 +797,32 @@ func listAntigravitySummarySessions(homeDir, workDir string) ([]core.AgentSessio
 		})
 	}
 	return sessions, rows.Err()
+}
+
+func deleteAntigravitySummaryRow(homeDir, sessionID string) bool {
+	dbPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "_pragma=busy_timeout(1000)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		slog.Debug("antigravity: open conversation_summaries.db for delete failed", "error", err)
+		return false
+	}
+	defer func() { _ = db.Close() }()
+
+	res, err := db.Exec(`DELETE FROM conversation_summaries WHERE conversation_id = ?`, sessionID)
+	if err != nil {
+		slog.Debug("antigravity: delete summary row failed", "session_id", sessionID, "error", err)
+		return false
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0
 }
 
 func normalizeWorkspacePath(dir string) string {
