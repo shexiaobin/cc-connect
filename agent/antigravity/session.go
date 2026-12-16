@@ -199,6 +199,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	stderrBuf := newCappedTailBuffer(agyMaxStderrBytes)
 	cmd.Stderr = stderrBuf
 
+	sendStartedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("antigravitySession: start: %w", err)
 	}
@@ -207,7 +208,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, stderrBuf, turnDone, preEntries, time.Now())
+		as.readLoop(ctx, cmd, stdout, stderrBuf, turnDone, preEntries, sendStartedAt)
 	}()
 
 	return nil
@@ -310,7 +311,7 @@ func (b *cappedTailBuffer) Write(p []byte) (int, error) {
 	if b.maxBytes <= 0 {
 		return len(p), nil
 	}
-	if len(p) >= b.maxBytes {
+	if len(p) > b.maxBytes {
 		b.buf = append(b.buf[:0], p[len(p)-b.maxBytes:]...)
 		b.truncated = true
 		return len(p), nil
@@ -545,18 +546,12 @@ func formatUpdateStepsProgress(steps []agyProgressStep, prev map[string]string) 
 func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *cappedTailBuffer, turnDone chan struct{}, preEntries map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
 
-	var closeDoneOnce sync.Once
-	closeTurnDone := func() {
-		closeDoneOnce.Do(func() {
-			close(turnDone)
-		})
-	}
-
 	st := newAgyTurnState()
 
 	defer func() {
-		closeTurnDone()
 		err := cmd.Wait()
+		// Cancellation closes stdout before the process finishes its SIGTERM cleanup.
+		close(turnDone)
 
 		// Detect conversation ID if this was the first turn of a fresh session
 		// and stream-json did not already report it.
@@ -589,14 +584,14 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 
 		var emitErr error
-		if err != nil {
+		if resultErr != nil {
+			slog.Error("antigravitySession: turn failed", "error", resultErr)
+			emitErr = resultErr
+		} else if err != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
 			if stderrMsg != "" {
 				slog.Error("antigravitySession: process failed", "error", err, "stderr", stderrMsg)
 				emitErr = fmt.Errorf("%s", stderrMsg)
-			} else if resultErr != nil {
-				slog.Error("antigravitySession: turn failed", "error", resultErr)
-				emitErr = resultErr
 			} else if as.ctx.Err() == nil {
 				if ctx.Err() != nil {
 					emitErr = fmt.Errorf("antigravity turn failed: %w", ctx.Err())
@@ -604,9 +599,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 					emitErr = fmt.Errorf("antigravity process exited: %w", err)
 				}
 			}
-		} else if resultErr != nil {
-			slog.Error("antigravitySession: result error", "error", resultErr)
-			emitErr = resultErr
+		} else if st.sawStreamJSON && st.finalResult == nil && !st.streamedText && len(st.seenToolStart) == 0 && as.ctx.Err() == nil {
+			emitErr = fmt.Errorf("antigravity stream ended without a result, response text or tool call")
 		}
 
 		if emitErr != nil {
@@ -626,7 +620,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 		}
 
-		usage := as.resolveTurnContextUsage(sid, st)
+		usage := as.resolveTurnContextUsage(sid, st, sendStartedAt)
 		as.storeContextUsage(usage)
 
 		resEvt := core.Event{
@@ -879,10 +873,10 @@ func contextUsageFromAgyUsage(u *agyUsage, model string) *core.ContextUsage {
 	}
 }
 
-func (as *antigravitySession) resolveTurnContextUsage(sid string, st *agyTurnState) *core.ContextUsage {
+func (as *antigravitySession) resolveTurnContextUsage(sid string, st *agyTurnState, sendStartedAt time.Time) *core.ContextUsage {
 	if sid != "" {
 		if homeDir, err := os.UserHomeDir(); err == nil {
-			if usage, tModel := readLatestTranscriptUsage(homeDir, sid); usage != nil {
+			if usage, tModel := readLatestTranscriptUsage(homeDir, sid, sendStartedAt); usage != nil {
 				if tModel != "" && as.GetModel() == "" {
 					as.runtimeModel.Store(tModel)
 				}
@@ -900,7 +894,7 @@ func (as *antigravitySession) resolveTurnContextUsage(sid string, st *agyTurnSta
 	return nil
 }
 
-func readLatestTranscriptUsage(homeDir, conversationID string) (*core.ContextUsage, string) {
+func readLatestTranscriptUsage(homeDir, conversationID string, sendStartedAt time.Time) (*core.ContextUsage, string) {
 	if strings.TrimSpace(homeDir) == "" || strings.TrimSpace(conversationID) == "" {
 		return nil, ""
 	}
@@ -912,7 +906,7 @@ func readLatestTranscriptUsage(homeDir, conversationID string) (*core.ContextUsa
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
+	if err != nil || info.Size() == 0 || info.ModTime().Before(sendStartedAt.Add(-2*time.Second)) {
 		return nil, ""
 	}
 	offset := int64(0)

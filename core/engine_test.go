@@ -1334,6 +1334,33 @@ func TestProcessInteractiveEvents_AppendsContextIndicatorInsideReplyFooter(t *te
 	}
 }
 
+func TestProcessInteractiveEvents_PreservesReportedContextWindowWithoutCache(t *testing.T) {
+	agent := &stubReplyFooterAgent{workDir: t.TempDir()}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+
+	key := "test:footer-window"
+	session := e.sessions.GetOrCreateActive(key)
+	s := newControllableSession("first-turn")
+	s.contextUsage = &ContextUsage{
+		ContextWindow:     1_000_000,
+		UsedTokens:        9533,
+		InputTokens:       9533,
+		CachedInputTokens: 0,
+	}
+	state := &interactiveState{agentSession: s, platform: p, agent: agent, replyCtx: key}
+	e.interactiveStates[key] = state
+	s.events <- Event{Type: EventResult, Content: "answer", InputTokens: 9533, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, nil, key, 0)
+
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "99% left") || strings.Contains(sent[0], "[ctx:") {
+		t.Fatalf("expected 99%% left from the reported window without a fallback estimate, got %q", sent)
+	}
+}
+
 func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)

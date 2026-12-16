@@ -14,6 +14,43 @@ import (
 	"time"
 )
 
+func TestAntigravitySession_CancelAllowsSIGTERMCleanup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	origGrace := agyKillGrace
+	agyKillGrace = time.Second
+	defer func() { agyKillGrace = origGrace }()
+
+	// Keep the shell itself ready for TERM. A foreground sleep can defer the trap.
+	script := `
+trap 'sleep 0.15; echo done > cleaned; exit 0' TERM
+echo ready
+while :; do :; done
+`
+	s, err := newAntigravitySession(t.Context(), "/bin/sh", []string{"-c", script}, workDir, "", "yolo", "resume", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Send("hang", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-s.Events():
+		if strings.TrimSpace(ev.Content) != "ready" {
+			t.Fatalf("expected ready after installing trap, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SIGTERM trap")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(workDir, "cleaned")); err != nil || string(data) != "done\n" {
+		t.Fatalf("SIGTERM cleanup did not finish before Close returned: %q, %v", data, err)
+	}
+}
+
 func TestAntigravitySession_CancelKillsProcessGroup(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()

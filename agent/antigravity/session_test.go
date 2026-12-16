@@ -298,6 +298,24 @@ func TestAntigravitySession_DetectsNewDBSessionInPlainTextFallback(t *testing.T)
 	}
 }
 
+func TestDeleteSession_RejectsDotAndPreservesBrain(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	for _, id := range []string{"first", "second"} {
+		if err := os.MkdirAll(filepath.Join(brain, id), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (&Agent{}).DeleteSession(t.Context(), "."); err == nil {
+		t.Error("DeleteSession accepted the brain directory")
+	}
+	if entries, err := os.ReadDir(brain); err != nil || len(entries) != 2 {
+		t.Fatalf("expected both sessions to survive, got %v, %v", entries, err)
+	}
+}
+
 func TestListAndDeleteAntigravitySummarySessions(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -767,7 +785,7 @@ func TestAntigravitySession_StreamErrorAndProcessErrorNoTrailingResult(t *testin
 		events := runFakeStreamTurnUntilClose(t, []string{
 			`{"event":"init","conversation_id":"conv-err-1"}`,
 			`{"event":"error","error":{"message":"quota exceeded"}}`,
-		})
+		}, false)
 		assertSingleErrorWithoutResult(t, events, "quota exceeded")
 	})
 
@@ -775,12 +793,34 @@ func TestAntigravitySession_StreamErrorAndProcessErrorNoTrailingResult(t *testin
 		events := runFakeStreamTurnUntilClose(t, []string{
 			`{"event":"init","conversation_id":"conv-err-2"}`,
 			`{"event":"result","result":{"conversation_id":"conv-err-2","status":"ERROR","error":"upstream 502"}}`,
-		})
+		}, false)
 		assertSingleErrorWithoutResult(t, events, "upstream 502")
 	})
 }
 
-func runFakeStreamTurnUntilClose(t *testing.T, streamLines []string) []core.Event {
+func TestAntigravitySession_NonzeroExitPrefersStructuredError(t *testing.T) {
+	for _, tc := range []struct{ name, line, want string }{
+		{"result", `{"event":"result","result":{"status":"ERROR","error":"quota exceeded"}}`, "quota exceeded"},
+		{"stream", `{"event":"error","error":{"message":"model unavailable"}}`, "model unavailable"},
+		{"stderr fallback", "", "process diagnostic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := runFakeStreamTurnUntilClose(t, []string{
+				`{"event":"init","conversation_id":"conv-failed"}`, tc.line,
+			}, true)
+			assertSingleErrorWithoutResult(t, events, tc.want)
+		})
+	}
+}
+
+func TestAntigravitySession_InitOnlyExitReportsError(t *testing.T) {
+	events := runFakeStreamTurnUntilClose(t, []string{
+		`{"event":"init","conversation_id":"conv-init"}`,
+	}, false)
+	assertSingleErrorWithoutResult(t, events, "without a result")
+}
+
+func runFakeStreamTurnUntilClose(t *testing.T, streamLines []string, failProcess bool) []core.Event {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
@@ -793,6 +833,9 @@ func runFakeStreamTurnUntilClose(t *testing.T, streamLines []string) []core.Even
 		script.WriteByte('\n')
 	}
 	script.WriteString("__AGY_ERR_EOF__\n")
+	if failProcess {
+		script.WriteString("echo 'process diagnostic' >&2\nexit 1\n")
+	}
 	if err := os.WriteFile(cmdPath, []byte(script.String()), 0o755); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -918,6 +961,51 @@ done:
 	}
 }
 
+func TestAntigravitySession_ResumeIgnoresStaleTranscriptUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	logDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "resume", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(logDir, "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"PLANNER_RESPONSE","input_tokens":99999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, step string
+		want       int
+	}{
+		{"step", `{"event":"step_update","step_update":{"usage":{"input_tokens":123}}}`, 123},
+		{"result", `{"event":"init","conversation_id":"resume"}`, 456},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "echo '" + tc.step + "'\n" + `echo '{"event":"result","result":{"usage":{"input_tokens":456}}}'`
+			s, err := newAntigravitySession(t.Context(), "sh", []string{"-c", script}, home, "", "yolo", "resume", nil, 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Send("resume", "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case ev := <-s.Events():
+				if ev.Type != core.EventResult || ev.InputTokens != tc.want {
+					t.Fatalf("expected current turn input tokens %d, got %+v", tc.want, ev)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for result")
+			}
+		})
+	}
+}
+
 func TestAntigravitySession_AttachmentsPersistAcrossTurnsWithoutOverwrite(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
@@ -982,6 +1070,14 @@ func TestAntigravitySession_AttachmentsPersistAcrossTurnsWithoutOverwrite(t *tes
 	imgs2, _ := filepath.Glob(filepath.Join(workDir, ".cc-connect", "attachments", "msg-2", "img_*.png"))
 	if len(imgs1) != 1 || len(imgs2) != 1 {
 		t.Fatalf("expected persisted images across turns, got imgs1=%v imgs2=%v", imgs1, imgs2)
+	}
+}
+
+func TestCappedTailBuffer_ExactFitIsNotTruncated(t *testing.T) {
+	b := newCappedTailBuffer(5)
+	_, _ = b.Write([]byte("12345"))
+	if got := b.String(); got != "12345" {
+		t.Fatalf("first write at capacity = %q, want 12345", got)
 	}
 }
 

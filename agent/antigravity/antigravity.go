@@ -28,10 +28,10 @@ func init() {
 
 // Agent drives the Antigravity CLI (agy) in headless mode.
 //
-// Modes (maps to agy approval and sandbox flags):
+// Modes:
 //   - "default":   ask for each tool through the cc-connect permission bridge
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
-//   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
+//   - "plan":      use agy's planning mode (--mode plan)
 type Agent struct {
 	workDir      string
 	model        string
@@ -111,8 +111,8 @@ func (a *Agent) SetWorkDir(dir string) {
 }
 
 func (a *Agent) GetWorkDir() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.workDir
 }
 
@@ -284,12 +284,13 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
-	return listAntigravitySessions(a.workDir)
+	return listAntigravitySessions(a.GetWorkDir())
 }
 
 func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" || strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+	if sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
+		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
 		return fmt.Errorf("invalid session id: %q", sessionID)
 	}
 
@@ -351,7 +352,7 @@ func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 	}
 
 	// Legacy Gemini CLI-compatible layout: ~/.gemini/tmp/<slug>/chats/*.jsonl
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.GetWorkDir()), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)
@@ -405,16 +406,21 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	return []core.PermissionModeInfo{
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask for approval through cc-connect on each tool use", DescZh: "每次工具调用都通过 cc-connect 请求确认"},
 		{Key: "yolo", Name: "YOLO", NameZh: "全自动", Desc: "Auto-approve all tool calls", DescZh: "自动批准所有工具调用"},
-		{Key: "plan", Name: "Plan", NameZh: "规划模式", Desc: "Read-only plan mode in sandbox", DescZh: "只读沙箱规划模式"},
+		{Key: "plan", Name: "Plan", NameZh: "规划模式", Desc: "Use Antigravity planning mode (--mode plan)", DescZh: "使用 Antigravity 规划模式（--mode plan）"},
 	}
 }
 
-func (a *Agent) CommandDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
+func (a *Agent) absWorkDir() string {
+	dir := a.GetWorkDir()
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		absDir = a.workDir
+		return dir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "commands")}
+	return absDir
+}
+
+func (a *Agent) CommandDirs() []string {
+	dirs := []string{filepath.Join(a.absWorkDir(), ".gemini", "commands")}
 	if home, err := os.UserHomeDir(); err == nil {
 		dirs = append(dirs, filepath.Join(home, ".gemini", "commands"))
 	}
@@ -422,10 +428,7 @@ func (a *Agent) CommandDirs() []string {
 }
 
 func (a *Agent) SkillDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
-	}
+	absDir := a.absWorkDir()
 	candidates := []string{
 		filepath.Join(absDir, ".agents", "skills"),
 		filepath.Join(absDir, ".gemini", "skills"),
@@ -451,11 +454,7 @@ func (a *Agent) SkillDirs() []string {
 func (a *Agent) CompressCommand() string { return "" }
 
 func (a *Agent) ProjectMemoryFile() string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
-	}
-	return filepath.Join(absDir, "GEMINI.md")
+	return filepath.Join(a.absWorkDir(), "GEMINI.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {

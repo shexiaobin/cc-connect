@@ -6127,7 +6127,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var legacyStatusFooter string
 			if !isSilent {
 				footerContext := replyFooterContextText(replyFooterSessionContextUsage(state.agentSession), e.i18n)
-				if e.showContextIndicator {
+				if e.showContextIndicator && footerContext == "" {
 					if sdkPlausible {
 						if text := contextIndicatorText(event.InputTokens); text != "" {
 							footerContext = text

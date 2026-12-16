@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -91,6 +92,37 @@ func TestAvailableModels_UsesCLIOutput(t *testing.T) {
 	}
 }
 
+func TestPermissionModes_PlanDescribesModeFlag(t *testing.T) {
+	for _, mode := range (&Agent{}).PermissionModes() {
+		if mode.Key == "plan" {
+			if !strings.Contains(mode.Desc, "--mode plan") || !strings.Contains(mode.DescZh, "--mode plan") {
+				t.Fatalf("plan descriptions should match the CLI flag: %+v", mode)
+			}
+			return
+		}
+	}
+	t.Fatal("missing plan mode")
+}
+
+func TestAgent_ConcurrentSetWorkDirAndDirectoryReads(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dirs := []string{t.TempDir(), t.TempDir()}
+	a := &Agent{workDir: dirs[0]}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 10 {
+			a.SetWorkDir(dirs[i%2])
+		}
+	}()
+	for range 10 {
+		a.SkillDirs()
+		a.CommandDirs()
+		a.ProjectMemoryFile()
+	}
+	<-done
+}
+
 func TestSkillDirs_IncludesAgentsAndGemini(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -113,4 +145,3 @@ func TestSkillDirs_IncludesAgentsAndGemini(t *testing.T) {
 		}
 	}
 }
-
