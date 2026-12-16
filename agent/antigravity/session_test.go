@@ -526,6 +526,193 @@ func TestSendDoesNotHoldStdinOpen(t *testing.T) {
 	}
 }
 
+func runFakeStreamTurn(t *testing.T, streamLines []string) []core.Event {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy-stream.sh")
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\ncat <<'__AGY_STREAM_EOF__'\n")
+	for _, line := range streamLines {
+		script.WriteString(line)
+		script.WriteByte('\n')
+	}
+	script.WriteString("__AGY_STREAM_EOF__\n")
+	if err := os.WriteFile(cmdPath, []byte(script.String()), 0o755); err != nil {
+		t.Fatalf("WriteFile fake agy: %v", err)
+	}
+
+	s, err := newAntigravitySession(context.Background(), cmdPath, nil, workDir, "", "yolo", "", nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("newAntigravitySession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send("test", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	var events []core.Event
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-s.Events():
+			events = append(events, ev)
+			if ev.Type == core.EventResult && ev.Done {
+				return events
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for EventResult; got %d events", len(events))
+		}
+	}
+}
+
+func TestAntigravitySession_UpdateStepsEmitsProgressWhenSilent(t *testing.T) {
+	events := runFakeStreamTurn(t, []string{
+		`{"event":"init","conversation_id":"conv-steps-1"}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Patch code","status":"pending"},{"title":"Run tests","status":"pending"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","output":"OK"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"done"},{"title":"Patch code","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":4,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","output":"OK"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":6,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"done"},{"title":"Patch code","status":"done"},{"title":"Run tests","status":"done"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":6,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","output":"OK"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-1","step_index":7,"state":"ACTIVE","step_type":"agent_response","text_delta":"All tasks completed."}}`,
+		`{"event":"result","result":{"conversation_id":"conv-steps-1","status":"SUCCESS","response":"All tasks completed."}}`,
+	})
+
+	type pair struct {
+		typ     core.EventType
+		content string
+		tool    string
+	}
+	var got []pair
+	for _, ev := range events {
+		if ev.Type == core.EventText && ev.Content == "" {
+			continue
+		}
+		if ev.Type == core.EventText || ev.Type == core.EventToolUse || ev.Type == core.EventResult {
+			got = append(got, pair{typ: ev.Type, content: ev.Content, tool: ev.ToolName})
+		}
+	}
+
+	want := []pair{
+		{typ: core.EventText, content: "📋 进度（0/3）\n🔄 进行中：Inspect config"},
+		{typ: core.EventToolUse, tool: "update_steps"},
+		{typ: core.EventText, content: "📋 进度（1/3）\n✅ 已完成：Inspect config\n🔄 进行中：Patch code"},
+		{typ: core.EventToolUse, tool: "update_steps"},
+		{typ: core.EventToolUse, tool: "update_steps"},
+		{typ: core.EventText, content: "All tasks completed."},
+		{typ: core.EventResult, content: "All tasks completed."},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("events len = %d, want %d:\ngot:  %+v\nwant: %+v", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestAntigravitySession_UpdateStepsSkipsSyntheticWhenModelSpoke(t *testing.T) {
+	events := runFakeStreamTurn(t, []string{
+		`{"event":"init","conversation_id":"conv-steps-2"}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-2","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Starting inspection now."}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-2","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Patch code","status":"pending"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-2","step_index":2,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","output":"OK"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-2","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"done"},{"title":"Patch code","status":"in_progress"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-2","step_index":4,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","output":"OK"}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-steps-2","status":"SUCCESS","response":"Done."}}`,
+	})
+
+	var texts []string
+	for _, ev := range events {
+		if ev.Type == core.EventText && ev.Content != "" {
+			texts = append(texts, ev.Content)
+		}
+	}
+	wantTexts := []string{
+		"Starting inspection now.",
+		"📋 进度（1/2）\n✅ 已完成：Inspect config\n🔄 进行中：Patch code",
+		"Done.",
+	}
+	if len(texts) != len(wantTexts) {
+		t.Fatalf("texts = %q, want %q", texts, wantTexts)
+	}
+	for i := range wantTexts {
+		if texts[i] != wantTexts[i] {
+			t.Fatalf("texts[%d] = %q, want %q", i, texts[i], wantTexts[i])
+		}
+	}
+}
+
+func TestAntigravitySession_UpdateStepsDedupsAndShowsFailure(t *testing.T) {
+	events := runFakeStreamTurn(t, []string{
+		`{"event":"init","conversation_id":"conv-steps-3"}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-3","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":"[{\"title\":\"Step A\",\"status\":\"in_progress\"},{\"title\":\"Step B\",\"status\":\"pending\"}]"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-3","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":"[{\"title\":\"Step A\",\"status\":\"in_progress\"},{\"title\":\"Step B\",\"status\":\"pending\"}]"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-3","step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"failed"},{"title":"Step B","status":"pending"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-3","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"Step A failed."}}`,
+		`{"event":"result","result":{"conversation_id":"conv-steps-3","status":"SUCCESS","response":"Step A failed."}}`,
+	})
+
+	var texts []string
+	for _, ev := range events {
+		if ev.Type == core.EventText && ev.Content != "" {
+			texts = append(texts, ev.Content)
+		}
+	}
+	wantTexts := []string{
+		"📋 进度（0/2）\n🔄 进行中：Step A",
+		"📋 进度（0/2）\n❌ 失败：Step A",
+		"Step A failed.",
+	}
+	if len(texts) != len(wantTexts) {
+		t.Fatalf("texts = %q, want %q", texts, wantTexts)
+	}
+	for i := range wantTexts {
+		if texts[i] != wantTexts[i] {
+			t.Fatalf("texts[%d] = %q, want %q", i, texts[i], wantTexts[i])
+		}
+	}
+}
+
+func TestAntigravitySession_FinalResponseGuardAfterTools(t *testing.T) {
+	events := runFakeStreamTurn(t, []string{
+		`{"event":"init","conversation_id":"conv-steps-4"}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-4","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"in_progress"}]}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-steps-4","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo ok"}}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-steps-4","status":"SUCCESS","response":"Final fallback body"}}`,
+	})
+
+	var texts []string
+	var sawResult bool
+	for _, ev := range events {
+		if ev.Type == core.EventText && ev.Content != "" {
+			if sawResult {
+				t.Fatalf("EventText %q emitted after EventResult", ev.Content)
+			}
+			texts = append(texts, ev.Content)
+		}
+		if ev.Type == core.EventResult {
+			sawResult = true
+		}
+	}
+	wantTexts := []string{
+		"📋 进度（0/1）\n🔄 进行中：Step A",
+		"Final fallback body",
+	}
+	if len(texts) != len(wantTexts) {
+		t.Fatalf("texts = %q, want %q", texts, wantTexts)
+	}
+	for i := range wantTexts {
+		if texts[i] != wantTexts[i] {
+			t.Fatalf("texts[%d] = %q, want %q", i, texts[i], wantTexts[i])
+		}
+	}
+}
+
 func contains(xs []string, want string) bool {
 	for _, x := range xs {
 		if strings.TrimSpace(x) == want {

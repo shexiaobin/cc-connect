@@ -283,16 +283,150 @@ func (as *antigravitySession) recordSessionID(sid string) {
 	}
 }
 
+type agyProgressStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+type agyTurnState struct {
+	sawStreamJSON     bool
+	streamedText      bool
+	textSinceLastTool bool
+	finalResult       *agyResultPayload
+	seenToolStart     map[int]bool
+	seenToolDone      map[int]bool
+	prevStepStatus    map[string]string
+	lastStepSummary   string
+}
+
+func newAgyTurnState() *agyTurnState {
+	return &agyTurnState{
+		seenToolStart:  make(map[int]bool),
+		seenToolDone:   make(map[int]bool),
+		prevStepStatus: make(map[string]string),
+	}
+}
+
+func parseUpdateStepsParam(params map[string]any) []agyProgressStep {
+	if len(params) == 0 {
+		return nil
+	}
+	rawSteps, ok := params["steps"]
+	if !ok || rawSteps == nil {
+		return nil
+	}
+
+	var parsed []agyProgressStep
+	switch v := rawSteps.(type) {
+	case string:
+		if err := json.Unmarshal([]byte(v), &parsed); err != nil {
+			return nil
+		}
+	case []any:
+		parsed = make([]agyProgressStep, 0, len(v))
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			title, _ := m["title"].(string)
+			status, _ := m["status"].(string)
+			parsed = append(parsed, agyProgressStep{Title: title, Status: status})
+		}
+	default:
+		return nil
+	}
+
+	steps := make([]agyProgressStep, 0, len(parsed))
+	for _, s := range parsed {
+		title := strings.TrimSpace(s.Title)
+		if title == "" {
+			continue
+		}
+		steps = append(steps, agyProgressStep{
+			Title:  title,
+			Status: strings.ToLower(strings.TrimSpace(s.Status)),
+		})
+	}
+	return steps
+}
+
+func formatUpdateStepsProgress(steps []agyProgressStep, prev map[string]string) string {
+	total := len(steps)
+	var (
+		doneCount          int
+		newlyDone          []string
+		newlyFailed        []string
+		inProgress         []string
+		hasActiveOrPending bool
+	)
+
+	current := make(map[string]string, total)
+	for _, s := range steps {
+		title := strings.TrimSpace(s.Title)
+		if title == "" {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(s.Status))
+		prevStatus := ""
+		if prev != nil {
+			prevStatus = prev[title]
+		}
+		current[title] = status
+
+		switch status {
+		case "done":
+			doneCount++
+			if prevStatus != "done" {
+				newlyDone = append(newlyDone, title)
+			}
+		case "in_progress":
+			inProgress = append(inProgress, title)
+			hasActiveOrPending = true
+		case "pending":
+			hasActiveOrPending = true
+		case "failed":
+			if prevStatus != "failed" {
+				newlyFailed = append(newlyFailed, title)
+			}
+		}
+	}
+
+	if prev != nil {
+		for k := range prev {
+			if _, ok := current[k]; !ok {
+				delete(prev, k)
+			}
+		}
+		for k, v := range current {
+			prev[k] = v
+		}
+	}
+
+	if total == 0 || (!hasActiveOrPending && len(newlyFailed) == 0) {
+		return ""
+	}
+	if len(newlyDone) == 0 && len(newlyFailed) == 0 && len(inProgress) == 0 {
+		return ""
+	}
+
+	lines := []string{fmt.Sprintf("📋 进度（%d/%d）", doneCount, total)}
+	if len(newlyDone) > 0 {
+		lines = append(lines, "✅ 已完成："+strings.Join(newlyDone, "、"))
+	}
+	if len(newlyFailed) > 0 {
+		lines = append(lines, "❌ 失败："+strings.Join(newlyFailed, "、"))
+	}
+	if len(inProgress) > 0 {
+		lines = append(lines, "🔄 进行中："+strings.Join(inProgress, "、"))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
 
-	var (
-		sawStreamJSON bool
-		streamedText  bool
-		finalResult   *agyResultPayload
-		seenToolStart = make(map[int]bool)
-		seenToolDone  = make(map[int]bool)
-	)
+	st := newAgyTurnState()
 
 	defer func() {
 		for _, f := range tempFiles {
@@ -319,8 +453,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 
 		sid := as.CurrentSessionID()
 		var resultErr error
-		if finalResult != nil && (strings.EqualFold(finalResult.Status, "ERROR") || strings.TrimSpace(finalResult.Error) != "") {
-			errMsg := strings.TrimSpace(finalResult.Error)
+		if st.finalResult != nil && (strings.EqualFold(st.finalResult.Status, "ERROR") || strings.TrimSpace(st.finalResult.Error) != "") {
+			errMsg := strings.TrimSpace(st.finalResult.Error)
 			if errMsg == "" {
 				errMsg = "antigravity turn failed"
 			}
@@ -353,22 +487,31 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 		}
 
+		// Ensure the final response text is surfaced if tools ran and no trailing
+		// agent_response text delta was emitted before result.
+		if st.sawStreamJSON && !st.textSinceLastTool && len(st.seenToolStart) > 0 && st.finalResult != nil && strings.TrimSpace(st.finalResult.Response) != "" {
+			select {
+			case as.events <- core.Event{Type: core.EventText, Content: st.finalResult.Response}:
+			case <-as.ctx.Done():
+			}
+		}
+
 		resEvt := core.Event{
 			Type:      core.EventResult,
 			SessionID: sid,
 			Done:      true,
 			Error:     resultErr,
 		}
-		if finalResult != nil {
-			if finalResult.Response != "" {
-				resEvt.Content = finalResult.Response
+		if st.finalResult != nil {
+			if st.finalResult.Response != "" {
+				resEvt.Content = st.finalResult.Response
 			}
-			if finalResult.Usage != nil {
-				resEvt.InputTokens = finalResult.Usage.InputTokens
-				resEvt.OutputTokens = finalResult.Usage.OutputTokens
-				resEvt.CacheReadInputTokens = finalResult.Usage.CacheReadTokens
+			if st.finalResult.Usage != nil {
+				resEvt.InputTokens = st.finalResult.Usage.InputTokens
+				resEvt.OutputTokens = st.finalResult.Usage.OutputTokens
+				resEvt.CacheReadInputTokens = st.finalResult.Usage.CacheReadTokens
 			}
-		} else if !streamedText && resultErr != nil {
+		} else if !st.streamedText && resultErr != nil {
 			resEvt.Content = resultErr.Error()
 		}
 
@@ -392,8 +535,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			if trimmed != "" && strings.HasPrefix(trimmed, "{") {
 				var ev agyStreamEvent
 				if json.Unmarshal([]byte(trimmed), &ev) == nil && isKnownAgyStreamEvent(ev.Event) {
-					sawStreamJSON = true
-					as.handleStreamEvent(&ev, &streamedText, &finalResult, seenToolStart, seenToolDone)
+					st.sawStreamJSON = true
+					as.handleStreamEvent(&ev, st)
 					if err != nil {
 						if err != io.EOF && !strings.Contains(err.Error(), "file already closed") {
 							slog.Error("antigravitySession: read error", "error", err)
@@ -409,7 +552,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 
 			// Fallback for plain-text output (legacy agy or mock test scripts).
-			if !sawStreamJSON {
+			if !st.sawStreamJSON {
 				select {
 				case as.events <- core.Event{Type: core.EventText, Content: line}:
 				case <-as.ctx.Done():
@@ -439,7 +582,25 @@ func isKnownAgyStreamEvent(eventType string) bool {
 	}
 }
 
-func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText *bool, finalResult **agyResultPayload, seenToolStart, seenToolDone map[int]bool) {
+func (as *antigravitySession) emitUpdateStepsProgress(st *agyTurnState, toolInfo *agyToolInfo) bool {
+	if toolInfo == nil {
+		return true
+	}
+	steps := parseUpdateStepsParam(toolInfo.Parameters)
+	summary := formatUpdateStepsProgress(steps, st.prevStepStatus)
+	if !st.textSinceLastTool && summary != "" && summary != st.lastStepSummary {
+		st.lastStepSummary = summary
+		st.streamedText = true
+		select {
+		case as.events <- core.Event{Type: core.EventText, Content: summary}:
+		case <-as.ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, st *agyTurnState) {
 	switch ev.Event {
 	case "init":
 		as.recordSessionID(ev.ConversationID)
@@ -461,7 +622,10 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText
 				}
 			}
 			if su.TextDelta != "" {
-				*streamedText = true
+				st.streamedText = true
+				if strings.TrimSpace(su.TextDelta) != "" {
+					st.textSinceLastTool = true
+				}
 				select {
 				case as.events <- core.Event{Type: core.EventText, Content: su.TextDelta}:
 				case <-as.ctx.Done():
@@ -474,8 +638,12 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText
 				toolName = su.ToolInfo.Name
 			}
 			state := strings.ToUpper(strings.TrimSpace(su.State))
-			if state == "ACTIVE" && !seenToolStart[su.StepIndex] {
-				seenToolStart[su.StepIndex] = true
+			if state == "ACTIVE" && !st.seenToolStart[su.StepIndex] {
+				st.seenToolStart[su.StepIndex] = true
+				if toolName == "update_steps" && !as.emitUpdateStepsProgress(st, su.ToolInfo) {
+					return
+				}
+				st.textSinceLastTool = false
 				var input string
 				if su.ToolInfo != nil {
 					input = formatStreamToolInput(su.ToolInfo.Parameters)
@@ -485,8 +653,21 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText
 				case <-as.ctx.Done():
 					return
 				}
-			} else if state == "DONE" && !seenToolDone[su.StepIndex] {
-				seenToolDone[su.StepIndex] = true
+			} else if state == "DONE" && !st.seenToolDone[su.StepIndex] {
+				st.seenToolDone[su.StepIndex] = true
+				if toolName == "update_steps" && !st.seenToolStart[su.StepIndex] && su.ToolInfo != nil {
+					st.seenToolStart[su.StepIndex] = true
+					if !as.emitUpdateStepsProgress(st, su.ToolInfo) {
+						return
+					}
+					st.textSinceLastTool = false
+					input := formatStreamToolInput(su.ToolInfo.Parameters)
+					select {
+					case as.events <- core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}:
+					case <-as.ctx.Done():
+						return
+					}
+				}
 				var output string
 				if su.ToolInfo != nil {
 					output = strings.TrimSpace(su.ToolInfo.Output)
@@ -509,7 +690,7 @@ func (as *antigravitySession) handleStreamEvent(ev *agyStreamEvent, streamedText
 			if ev.Result.ConversationID != "" {
 				as.recordSessionID(ev.Result.ConversationID)
 			}
-			*finalResult = ev.Result
+			st.finalResult = ev.Result
 		}
 	}
 }
